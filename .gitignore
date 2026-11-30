@@ -32,6 +32,13 @@ yarn-error.log*
 
 # env files (can opt-in for committing if needed)
 .env*
+!.env.example
+
+# local sqlite database files
+/data/
+
+# local uploaded DPR documents
+/storage/
 
 # vercel
 .vercel

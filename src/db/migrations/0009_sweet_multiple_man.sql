@@ -1,0 +1,2 @@
+ALTER TABLE `observations` ADD `cross_doc_finding_id` text REFERENCES `cross_doc_findings`(`id`) ON DELETE SET NULL;--> statement-breakpoint
+CREATE INDEX `idx_observations_cross_doc_finding` ON `observations` (`cross_doc_finding_id`);

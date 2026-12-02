@@ -4,7 +4,7 @@ import { z } from "zod";
 
 const LOG_LEVELS = ["debug", "info", "warn", "error"] as const;
 const OCR_PROVIDERS = ["auto", "tesseract-cli", "disabled"] as const;
-const STORAGE_PROVIDERS = ["local", "s3"] as const;
+const STORAGE_PROVIDERS = ["local", "s3", "disabled"] as const;
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 
@@ -69,14 +69,14 @@ export function validateDatabaseConfig(
 }
 
 export function validateStorageConfig(raw: {
-  STORAGE_PROVIDER: "local" | "s3";
+  STORAGE_PROVIDER: "local" | "s3" | "disabled";
   S3_ENDPOINT?: string;
   S3_BUCKET?: string;
   S3_REGION: string;
   S3_ACCESS_KEY_ID?: string;
   S3_SECRET_ACCESS_KEY?: string;
 }): Array<{ field: string; message: string }> {
-  if (raw.STORAGE_PROVIDER === "local") {
+  if (raw.STORAGE_PROVIDER === "local" || raw.STORAGE_PROVIDER === "disabled") {
     return [];
   }
 

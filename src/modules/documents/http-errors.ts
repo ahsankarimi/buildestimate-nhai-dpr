@@ -10,6 +10,7 @@ import {
 } from "./service";
 import {
   StorageConfigurationError,
+  StorageDisabledError,
   StorageObjectNotFoundError,
   StorageProviderError,
 } from "./storage";
@@ -41,6 +42,9 @@ export function handleDocumentApiError(
   }
   if (error instanceof StorageObjectNotFoundError) {
     return jsonError("Stored PDF file could not be found.", 404);
+  }
+  if (error instanceof StorageDisabledError) {
+    return jsonError(error.message, 503);
   }
   if (error instanceof StorageConfigurationError) {
     return jsonError("Object storage service is not configured.", 503);

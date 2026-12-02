@@ -33,7 +33,14 @@ export async function POST(
 ) {
   const { projectId } = await context.params;
 
-  if (getEnv().STORAGE_PROVIDER === "s3") {
+  const storageProvider = getEnv().STORAGE_PROVIDER;
+  if (storageProvider === "disabled") {
+    return jsonError(
+      "Object storage is disabled (STORAGE_PROVIDER=disabled). PDF uploads are unavailable in this preview.",
+      503
+    );
+  }
+  if (storageProvider === "s3") {
     return jsonError(
       "Direct multipart upload is disabled in remote S3/R2 mode. Initialize upload via /upload-url.",
       400

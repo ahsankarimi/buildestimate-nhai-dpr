@@ -29,6 +29,15 @@ export class StorageProviderError extends Error {
   }
 }
 
+export class StorageDisabledError extends Error {
+  constructor(
+    message = "Object storage is disabled (STORAGE_PROVIDER=disabled). PDF upload, download, and binary processing are unavailable."
+  ) {
+    super(message);
+    this.name = "StorageDisabledError";
+  }
+}
+
 /**
  * Normalizes and validates a logical object storage key against null bytes,
  * leading slashes, drive letters, and path traversal segments.

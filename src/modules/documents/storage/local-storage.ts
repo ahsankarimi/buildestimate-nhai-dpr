@@ -12,6 +12,7 @@ import { getEnv, validateStorageConfig } from "@/lib/env";
 import {
   normalizeSafeStorageKey,
   StorageConfigurationError,
+  StorageDisabledError,
   StorageObjectNotFoundError,
   StoragePathError,
 } from "./errors";
@@ -197,6 +198,9 @@ export function createStorageAdapter(rootDir?: string): FileStorageAdapter {
   }
 
   const env = getEnv();
+  if (env.STORAGE_PROVIDER === "disabled") {
+    throw new StorageDisabledError();
+  }
   if (env.STORAGE_PROVIDER === "local") {
     return new LocalFileStorage(env.STORAGE_ROOT);
   }

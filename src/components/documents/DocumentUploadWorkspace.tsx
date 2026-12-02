@@ -22,6 +22,7 @@ interface DocumentUploadWorkspaceProps {
   projectCode: string;
   projectName: string;
   maxUploadSizeBytes: number;
+  storageDisabled?: boolean;
   initialDocuments?: PublicDocumentDto[];
 }
 
@@ -43,6 +44,7 @@ export function DocumentUploadWorkspace({
   projectCode,
   projectName,
   maxUploadSizeBytes,
+  storageDisabled = false,
   initialDocuments,
 }: DocumentUploadWorkspaceProps) {
   const [documents, setDocuments] = useState<PublicDocumentDto[]>(
@@ -558,6 +560,18 @@ export function DocumentUploadWorkspace({
         </div>
       </div>
 
+      {storageDisabled && (
+        <div
+          role="status"
+          className="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900"
+        >
+          <strong>Cloud Object Storage Unavailable:</strong> PDF upload, binary
+          PDF download, and raw PDF reprocessing are disabled in this preview (
+          <code>STORAGE_PROVIDER=disabled</code>). Extracted pages, findings,
+          validations, and report exports remain available.
+        </div>
+      )}
+
       {errorMessage && (
         <div
           role="alert"
@@ -715,14 +729,16 @@ export function DocumentUploadWorkspace({
           <button
             type="button"
             onClick={handleUpload}
-            disabled={uploading || queuedFiles.length === 0}
+            disabled={storageDisabled || uploading || queuedFiles.length === 0}
             className="w-full rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            {uploading
-              ? `Uploading (${uploadProgress}%)...`
-              : `Upload ${
-                  queuedFiles.length > 0 ? `${queuedFiles.length} ` : ""
-                }PDF Document${queuedFiles.length === 1 ? "" : "s"}`}
+            {storageDisabled
+              ? "PDF Upload Disabled (No Object Storage)"
+              : uploading
+                ? `Uploading (${uploadProgress}%)...`
+                : `Upload ${
+                    queuedFiles.length > 0 ? `${queuedFiles.length} ` : ""
+                  }PDF Document${queuedFiles.length === 1 ? "" : "s"}`}
           </button>
         </div>
 

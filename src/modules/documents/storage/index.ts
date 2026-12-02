@@ -1,6 +1,7 @@
 export {
   normalizeSafeStorageKey,
   StorageConfigurationError,
+  StorageDisabledError,
   StorageObjectNotFoundError,
   StoragePathError,
   StorageProviderError,

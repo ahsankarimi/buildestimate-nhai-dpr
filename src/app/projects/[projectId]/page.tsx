@@ -121,6 +121,7 @@ async function ProjectWorkspaceLoader({
           projectCode={project.projectCode}
           projectName={project.name}
           maxUploadSizeBytes={env.MAX_UPLOAD_SIZE_BYTES}
+          storageDisabled={env.STORAGE_PROVIDER === "disabled"}
           initialDocuments={docsResult.documents}
         />
       </main>

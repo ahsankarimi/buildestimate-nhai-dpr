@@ -7,6 +7,8 @@ import {
 } from "@/lib/public-demo";
 
 export async function GET(request: NextRequest) {
+  // Reading request.url marks this handler dynamic under Cache Components.
+  void request.url;
   const env = getEnv();
   const publicInteractiveDemo = isPublicInteractiveDemoActive(env);
   const authenticated = await isRequestAuthenticatedSession(request);

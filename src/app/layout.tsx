@@ -1,4 +1,4 @@
-import type { CSSProperties } from "react";
+import { Suspense, type CSSProperties } from "react";
 import type { Metadata } from "next";
 import { PublicDemoBanner } from "@/components/demo/PublicDemoBanner";
 import "./globals.css";
@@ -20,7 +20,9 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
     <html lang="en" style={systemFontVariables} className="h-full antialiased">
       <body className="min-h-full flex flex-col bg-slate-50 font-sans text-slate-900">
-        <PublicDemoBanner />
+        <Suspense fallback={null}>
+          <PublicDemoBanner />
+        </Suspense>
         {children}
       </body>
     </html>

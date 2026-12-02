@@ -12,6 +12,8 @@ import {
   runProjectValidation,
 } from "@/modules/validation/service";
 
+export const maxDuration = 60;
+
 interface RouteContext {
   params: Promise<{ projectId: string }>;
 }

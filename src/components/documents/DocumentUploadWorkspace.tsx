@@ -242,65 +242,228 @@ export function DocumentUploadWorkspace({
     setErrorMessage(null);
     setStatusMessage(null);
 
-    const formData = new FormData();
-    formData.append("documentType", selectedCategory);
-    if (queuedFiles.length === 1 && customTitle.trim().length > 0) {
-      formData.append("title", customTitle.trim());
-    }
-    for (const file of queuedFiles) {
-      formData.append("files", file);
-    }
-
     try {
-      const result = await new Promise<{
-        ok: boolean;
-        status: number;
-        body: {
-          documents?: PublicDocumentDto[];
-          error?: { message: string };
-        };
-      }>((resolve, reject) => {
-        const xhr = new XMLHttpRequest();
-        xhr.open("POST", `/api/projects/${projectId}/documents`);
+      const firstFile = queuedFiles[0];
+      const probeResponse = await fetch(
+        `/api/projects/${projectId}/documents/upload-url`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            documentType: selectedCategory,
+            title:
+              queuedFiles.length === 1 && customTitle.trim().length > 0
+                ? customTitle.trim()
+                : undefined,
+            fileName: firstFile.name,
+            contentType: firstFile.type || "application/pdf",
+            fileSizeBytes: firstFile.size,
+          }),
+        }
+      );
 
-        xhr.upload.onprogress = (event) => {
-          if (event.lengthComputable && event.total > 0) {
-            setUploadProgress(Math.round((event.loaded / event.total) * 100));
+      const probeBody = (await probeResponse.json().catch(() => null)) as
+        | {
+            mode?: "local" | "s3";
+            uploadEndpoint?: string;
+            uploadUrl?: string;
+            method?: "PUT";
+            headers?: Record<string, string>;
+            uploadToken?: string;
+            error?: { message: string };
           }
-        };
+        | null;
 
-        xhr.onload = () => {
-          try {
-            const parsed = JSON.parse(xhr.responseText) as {
-              documents?: PublicDocumentDto[];
-              error?: { message: string };
-            };
-            resolve({
-              ok: xhr.status >= 200 && xhr.status < 300,
-              status: xhr.status,
-              body: parsed,
-            });
-          } catch {
-            reject(new Error("Invalid response received from upload endpoint."));
-          }
-        };
-
-        xhr.onerror = () => {
-          reject(new Error("Network error during PDF upload."));
-        };
-
-        xhr.send(formData);
-      });
-
-      if (!result.ok || !result.body.documents) {
+      if (!probeResponse.ok || !probeBody?.mode) {
         setErrorMessage(
-          result.body.error?.message ??
-            `Upload failed with status ${result.status}.`
+          probeBody?.error?.message ??
+            `Upload initialization failed with status ${probeResponse.status}.`
         );
         return;
       }
 
-      const uploadedDocs = result.body.documents;
+      let uploadedDocs: PublicDocumentDto[] = [];
+
+      if (probeBody.mode === "s3") {
+        const totalBytes = queuedFiles.reduce((sum, f) => sum + f.size, 0);
+        let uploadedBytesBeforeCurrent = 0;
+
+        for (let idx = 0; idx < queuedFiles.length; idx += 1) {
+          const file = queuedFiles[idx];
+          let initPayload = probeBody;
+
+          if (idx > 0) {
+            const nextInitRes = await fetch(
+              `/api/projects/${projectId}/documents/upload-url`,
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  documentType: selectedCategory,
+                  fileName: file.name,
+                  contentType: file.type || "application/pdf",
+                  fileSizeBytes: file.size,
+                }),
+              }
+            );
+            const nextInitBody = (await nextInitRes
+              .json()
+              .catch(() => null)) as typeof probeBody;
+            if (!nextInitRes.ok || nextInitBody?.mode !== "s3") {
+              setErrorMessage(
+                nextInitBody?.error?.message ??
+                  `Failed to initialize upload for "${file.name}".`
+              );
+              return;
+            }
+            initPayload = nextInitBody;
+          }
+
+          if (!initPayload.uploadUrl || !initPayload.uploadToken) {
+            setErrorMessage("Invalid direct upload response from server.");
+            return;
+          }
+
+          await new Promise<void>((resolve, reject) => {
+            const xhr = new XMLHttpRequest();
+            xhr.open(initPayload.method ?? "PUT", initPayload.uploadUrl!);
+
+            for (const [headerName, headerValue] of Object.entries(
+              initPayload.headers ?? {}
+            )) {
+              // Content-Length is automatically set by the browser for File bodies.
+              if (headerName.toLowerCase() === "content-length") {
+                continue;
+              }
+              xhr.setRequestHeader(headerName, headerValue);
+            }
+
+            xhr.upload.onprogress = (event) => {
+              if (event.lengthComputable && totalBytes > 0) {
+                const overall =
+                  ((uploadedBytesBeforeCurrent + event.loaded) / totalBytes) *
+                  100;
+                setUploadProgress(Math.min(99, Math.round(overall)));
+              }
+            };
+
+            xhr.onload = () => {
+              if (xhr.status >= 200 && xhr.status < 300) {
+                resolve();
+              } else {
+                reject(
+                  new Error(
+                    `Direct object storage upload failed for "${file.name}" (HTTP ${xhr.status}).`
+                  )
+                );
+              }
+            };
+
+            xhr.onerror = () => {
+              reject(
+                new Error(
+                  `Network or CORS error during direct upload for "${file.name}".`
+                )
+              );
+            };
+
+            xhr.send(file);
+          });
+
+          uploadedBytesBeforeCurrent += file.size;
+
+          const completeRes = await fetch(
+            `/api/projects/${projectId}/documents/complete`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                uploadToken: initPayload.uploadToken,
+              }),
+            }
+          );
+
+          const completeBody = (await completeRes.json().catch(() => null)) as {
+            document?: PublicDocumentDto;
+            error?: { message: string };
+          } | null;
+
+          if (!completeRes.ok || !completeBody?.document) {
+            setErrorMessage(
+              completeBody?.error?.message ??
+                `Upload verification failed for "${file.name}" (status ${completeRes.status}).`
+            );
+            return;
+          }
+
+          uploadedDocs.push(completeBody.document);
+        }
+      } else {
+        const formData = new FormData();
+        formData.append("documentType", selectedCategory);
+        if (queuedFiles.length === 1 && customTitle.trim().length > 0) {
+          formData.append("title", customTitle.trim());
+        }
+        for (const file of queuedFiles) {
+          formData.append("files", file);
+        }
+
+        const result = await new Promise<{
+          ok: boolean;
+          status: number;
+          body: {
+            documents?: PublicDocumentDto[];
+            error?: { message: string };
+          };
+        }>((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          xhr.open(
+            "POST",
+            probeBody.uploadEndpoint ?? `/api/projects/${projectId}/documents`
+          );
+
+          xhr.upload.onprogress = (event) => {
+            if (event.lengthComputable && event.total > 0) {
+              setUploadProgress(Math.round((event.loaded / event.total) * 100));
+            }
+          };
+
+          xhr.onload = () => {
+            try {
+              const parsed = JSON.parse(xhr.responseText) as {
+                documents?: PublicDocumentDto[];
+                error?: { message: string };
+              };
+              resolve({
+                ok: xhr.status >= 200 && xhr.status < 300,
+                status: xhr.status,
+                body: parsed,
+              });
+            } catch {
+              reject(
+                new Error("Invalid response received from upload endpoint.")
+              );
+            }
+          };
+
+          xhr.onerror = () => {
+            reject(new Error("Network error during PDF upload."));
+          };
+
+          xhr.send(formData);
+        });
+
+        if (!result.ok || !result.body.documents) {
+          setErrorMessage(
+            result.body.error?.message ??
+              `Upload failed with status ${result.status}.`
+          );
+          return;
+        }
+
+        uploadedDocs = result.body.documents;
+      }
+
       setDocuments((prev) => [...uploadedDocs, ...prev]);
       setQueuedFiles([]);
       setCustomTitle("");

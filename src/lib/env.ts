@@ -4,29 +4,246 @@ import { z } from "zod";
 
 const LOG_LEVELS = ["debug", "info", "warn", "error"] as const;
 const OCR_PROVIDERS = ["auto", "tesseract-cli", "disabled"] as const;
+const STORAGE_PROVIDERS = ["local", "s3"] as const;
 
-const envSchema = z.object({
-  DATABASE_URL: z
-    .string()
-    .trim()
-    .min(1, "DATABASE_URL is required and must not be empty.")
-    .refine(
-      (value) =>
-        value === ":memory:" ||
-        value.startsWith("file:") ||
-        value.startsWith("libsql://") ||
-        value.startsWith("https://") ||
-        value.startsWith("http://"),
-      {
-        message:
-          "DATABASE_URL must start with file:, libsql://, http://, https://, or be :memory:.",
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+
+export function isLocalDatabaseUrl(url: string): boolean {
+  return url === ":memory:" || url.startsWith("file:");
+}
+
+export function isRemoteDatabaseUrl(url: string): boolean {
+  return (
+    url.startsWith("libsql://") ||
+    url.startsWith("https://") ||
+    url.startsWith("http://")
+  );
+}
+
+export function requiresDatabaseAuthToken(url: string): boolean {
+  if (!isRemoteDatabaseUrl(url)) {
+    return false;
+  }
+  if (url.startsWith("http://")) {
+    try {
+      const parsed = new URL(url);
+      return !LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+    } catch {
+      return true;
+    }
+  }
+  return true;
+}
+
+export function validateDatabaseConfig(
+  url: string,
+  authToken?: string
+): string | null {
+  const trimmedUrl = url.trim();
+  if (!trimmedUrl) {
+    return "DATABASE_URL is required and must not be empty.";
+  }
+
+  if (isLocalDatabaseUrl(trimmedUrl)) {
+    return null;
+  }
+
+  if (!isRemoteDatabaseUrl(trimmedUrl)) {
+    return "DATABASE_URL must start with file:, libsql://, http://, https://, or be :memory:.";
+  }
+
+  try {
+    const parsed = new URL(trimmedUrl);
+    if (!parsed.hostname) {
+      return "DATABASE_URL must include a valid hostname for remote libSQL/Turso connections.";
+    }
+  } catch {
+    return "DATABASE_URL is not a valid remote libSQL/Turso URL.";
+  }
+
+  if (requiresDatabaseAuthToken(trimmedUrl) && (!authToken || !authToken.trim())) {
+    return "DATABASE_AUTH_TOKEN is required when DATABASE_URL points to a remote libSQL/Turso endpoint.";
+  }
+
+  return null;
+}
+
+export function validateStorageConfig(raw: {
+  STORAGE_PROVIDER: "local" | "s3";
+  S3_ENDPOINT?: string;
+  S3_BUCKET?: string;
+  S3_REGION: string;
+  S3_ACCESS_KEY_ID?: string;
+  S3_SECRET_ACCESS_KEY?: string;
+}): Array<{ field: string; message: string }> {
+  if (raw.STORAGE_PROVIDER === "local") {
+    return [];
+  }
+
+  const issues: Array<{ field: string; message: string }> = [];
+
+  if (!raw.S3_BUCKET) {
+    issues.push({
+      field: "S3_BUCKET",
+      message: "S3_BUCKET is required when STORAGE_PROVIDER is set to s3.",
+    });
+  }
+
+  if (!raw.S3_ACCESS_KEY_ID) {
+    issues.push({
+      field: "S3_ACCESS_KEY_ID",
+      message:
+        "S3_ACCESS_KEY_ID is required when STORAGE_PROVIDER is set to s3.",
+    });
+  }
+
+  if (!raw.S3_SECRET_ACCESS_KEY) {
+    issues.push({
+      field: "S3_SECRET_ACCESS_KEY",
+      message:
+        "S3_SECRET_ACCESS_KEY is required when STORAGE_PROVIDER is set to s3.",
+    });
+  }
+
+  if (raw.S3_ENDPOINT) {
+    try {
+      const parsed = new URL(raw.S3_ENDPOINT);
+      if (
+        (parsed.protocol !== "https:" && parsed.protocol !== "http:") ||
+        !parsed.hostname
+      ) {
+        issues.push({
+          field: "S3_ENDPOINT",
+          message:
+            "S3_ENDPOINT must be a valid http:// or https:// URL with a hostname.",
+        });
       }
-    ),
-  DATABASE_AUTH_TOKEN: z
-    .string()
-    .trim()
-    .optional()
-    .transform((value) => (value && value.length > 0 ? value : undefined)),
+    } catch {
+      issues.push({
+        field: "S3_ENDPOINT",
+        message: "S3_ENDPOINT must be a valid http:// or https:// URL.",
+      });
+    }
+  }
+
+  return issues;
+}
+
+const WEAK_AUTH_VALUES = new Set([
+  "password",
+  "changeme",
+  "secret",
+  "admin",
+  "demo",
+  "123456",
+  "12345678",
+  "your-demo-password",
+  "your-session-secret",
+]);
+
+export function validateDemoAuthConfig(raw: {
+  NODE_ENV: "development" | "test" | "production";
+  DEMO_ACCESS_PASSWORD?: string;
+  DEMO_SESSION_SECRET?: string;
+}): Array<{ field: string; message: string }> {
+  const issues: Array<{ field: string; message: string }> = [];
+  const hasPassword = Boolean(raw.DEMO_ACCESS_PASSWORD);
+  const hasSecret = Boolean(raw.DEMO_SESSION_SECRET);
+
+  if (hasPassword !== hasSecret) {
+    if (!hasPassword) {
+      issues.push({
+        field: "DEMO_ACCESS_PASSWORD",
+        message:
+          "DEMO_ACCESS_PASSWORD is required when DEMO_SESSION_SECRET is configured.",
+      });
+    }
+    if (!hasSecret) {
+      issues.push({
+        field: "DEMO_SESSION_SECRET",
+        message:
+          "DEMO_SESSION_SECRET is required when DEMO_ACCESS_PASSWORD is configured.",
+      });
+    }
+    return issues;
+  }
+
+  if (raw.NODE_ENV === "production" && (!hasPassword || !hasSecret)) {
+    if (!hasPassword) {
+      issues.push({
+        field: "DEMO_ACCESS_PASSWORD",
+        message:
+          "DEMO_ACCESS_PASSWORD is required in production to protect the private demo.",
+      });
+    }
+    if (!hasSecret) {
+      issues.push({
+        field: "DEMO_SESSION_SECRET",
+        message:
+          "DEMO_SESSION_SECRET is required in production to sign demo sessions.",
+      });
+    }
+    return issues;
+  }
+
+  if (hasPassword && raw.DEMO_ACCESS_PASSWORD) {
+    if (
+      raw.NODE_ENV === "production" &&
+      (raw.DEMO_ACCESS_PASSWORD.length < 12 ||
+        WEAK_AUTH_VALUES.has(raw.DEMO_ACCESS_PASSWORD.toLowerCase()))
+    ) {
+      issues.push({
+        field: "DEMO_ACCESS_PASSWORD",
+        message:
+          "DEMO_ACCESS_PASSWORD must be at least 12 characters and not a weak placeholder in production.",
+      });
+    }
+  }
+
+  if (hasSecret && raw.DEMO_SESSION_SECRET) {
+    if (
+      raw.DEMO_SESSION_SECRET.length < 32 ||
+      WEAK_AUTH_VALUES.has(raw.DEMO_SESSION_SECRET.toLowerCase())
+    ) {
+      issues.push({
+        field: "DEMO_SESSION_SECRET",
+        message:
+          "DEMO_SESSION_SECRET must be at least 32 characters and not a weak placeholder.",
+      });
+    }
+    if (
+      raw.DEMO_ACCESS_PASSWORD &&
+      raw.DEMO_SESSION_SECRET === raw.DEMO_ACCESS_PASSWORD
+    ) {
+      issues.push({
+        field: "DEMO_SESSION_SECRET",
+        message:
+          "DEMO_SESSION_SECRET must be distinct from DEMO_ACCESS_PASSWORD.",
+      });
+    }
+  }
+
+  return issues;
+}
+
+const envSchema = z
+  .object({
+    DATABASE_URL: z
+      .string()
+      .trim()
+      .min(1, "DATABASE_URL is required and must not be empty.")
+      .refine(
+        (value) => isLocalDatabaseUrl(value) || isRemoteDatabaseUrl(value),
+        {
+          message:
+            "DATABASE_URL must start with file:, libsql://, http://, https://, or be :memory:.",
+        }
+      ),
+    DATABASE_AUTH_TOKEN: z
+      .string()
+      .trim()
+      .optional()
+      .transform((value) => (value && value.length > 0 ? value : undefined)),
   APP_NAME: z
     .string()
     .trim()
@@ -36,11 +253,43 @@ const envSchema = z.object({
   NODE_ENV: z
     .enum(["development", "test", "production"])
     .default("development"),
-  STORAGE_ROOT: z
-    .string()
-    .trim()
-    .min(1)
-    .default("./storage/uploads"),
+    STORAGE_PROVIDER: z.enum(STORAGE_PROVIDERS).default("local"),
+    STORAGE_ROOT: z
+      .string()
+      .trim()
+      .min(1)
+      .default("./storage/uploads"),
+    S3_ENDPOINT: z
+      .string()
+      .trim()
+      .optional()
+      .transform((value) => (value && value.length > 0 ? value : undefined)),
+    S3_BUCKET: z
+      .string()
+      .trim()
+      .optional()
+      .transform((value) => (value && value.length > 0 ? value : undefined)),
+    S3_REGION: z
+      .string()
+      .trim()
+      .min(1)
+      .default("auto"),
+    S3_ACCESS_KEY_ID: z
+      .string()
+      .trim()
+      .optional()
+      .transform((value) => (value && value.length > 0 ? value : undefined)),
+    S3_SECRET_ACCESS_KEY: z
+      .string()
+      .trim()
+      .optional()
+      .transform((value) => (value && value.length > 0 ? value : undefined)),
+    S3_FORCE_PATH_STYLE: z
+      .enum(["true", "false"])
+      .optional()
+      .transform((value) =>
+        value === undefined ? undefined : value === "true"
+      ),
   MAX_UPLOAD_SIZE_BYTES: z.coerce
     .number()
     .int()
@@ -117,12 +366,54 @@ const envSchema = z.object({
     .min(1000)
     .max(100_000)
     .default(10_000),
-  EXTRACTION_LOW_CONFIDENCE_THRESHOLD: z.coerce
-    .number()
-    .min(0)
-    .max(1)
-    .default(0.7),
-});
+    EXTRACTION_LOW_CONFIDENCE_THRESHOLD: z.coerce
+      .number()
+      .min(0)
+      .max(1)
+      .default(0.7),
+    DEMO_ACCESS_PASSWORD: z
+      .string()
+      .trim()
+      .optional()
+      .transform((value) => (value && value.length > 0 ? value : undefined)),
+    DEMO_SESSION_SECRET: z
+      .string()
+      .trim()
+      .optional()
+      .transform((value) => (value && value.length > 0 ? value : undefined)),
+  })
+  .superRefine((data, ctx) => {
+    const dbError = validateDatabaseConfig(
+      data.DATABASE_URL,
+      data.DATABASE_AUTH_TOKEN
+    );
+    if (dbError) {
+      const field = dbError.includes("DATABASE_AUTH_TOKEN")
+        ? "DATABASE_AUTH_TOKEN"
+        : "DATABASE_URL";
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [field],
+        message: dbError,
+      });
+    }
+
+    for (const storageIssue of validateStorageConfig(data)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [storageIssue.field],
+        message: storageIssue.message,
+      });
+    }
+
+    for (const authIssue of validateDemoAuthConfig(data)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [authIssue.field],
+        message: authIssue.message,
+      });
+    }
+  });
 
 export type AppEnv = z.infer<typeof envSchema>;
 

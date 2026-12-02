@@ -3,7 +3,7 @@ import path from "node:path";
 import { createClient, type Client } from "@libsql/client";
 import { sql } from "drizzle-orm";
 import { drizzle, type LibSQLDatabase } from "drizzle-orm/libsql";
-import { getEnv } from "@/lib/env";
+import { getEnv, validateDatabaseConfig } from "@/lib/env";
 import * as schema from "./schema";
 
 export type AppDatabase = LibSQLDatabase<typeof schema>;
@@ -19,6 +19,18 @@ interface GlobalDbCache {
 }
 
 const globalForDb = globalThis as unknown as GlobalDbCache;
+const connectionAuthTokens = new WeakMap<DatabaseConnection, string | undefined>();
+
+export function redactDatabaseSecret(
+  message: string,
+  authToken?: string
+): string {
+  let sanitized = message.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]");
+  if (authToken && authToken.trim().length > 0) {
+    sanitized = sanitized.split(authToken).join("[REDACTED]");
+  }
+  return sanitized;
+}
 
 function ensureLocalSqliteDirectory(databaseUrl: string): void {
   if (!databaseUrl.startsWith("file:") || databaseUrl === "file::memory:") {
@@ -49,31 +61,52 @@ export function createDatabaseConnection(options?: {
   url?: string;
   authToken?: string;
 }): DatabaseConnection {
-  const env = options?.url ? null : getEnv();
-  const url = options?.url ?? env!.DATABASE_URL;
-  const authToken = options?.authToken ?? env?.DATABASE_AUTH_TOKEN;
+  const env = options?.url !== undefined ? null : getEnv();
+  const url = (options?.url ?? env!.DATABASE_URL).trim();
+  const rawToken =
+    options?.url !== undefined ? options.authToken : env?.DATABASE_AUTH_TOKEN;
+  const authToken =
+    rawToken && rawToken.trim().length > 0 ? rawToken.trim() : undefined;
+
+  const configError = validateDatabaseConfig(url, authToken);
+  if (configError) {
+    throw new Error(`Invalid database configuration: ${configError}`);
+  }
 
   ensureLocalSqliteDirectory(url);
 
-  const client = createClient({
-    url,
-    ...(authToken ? { authToken } : {}),
-  });
+  try {
+    const client = createClient({
+      url,
+      ...(authToken ? { authToken } : {}),
+    });
 
-  const db = drizzle(client, { schema });
+    const db = drizzle(client, { schema });
+    const connection: DatabaseConnection = { client, db, url };
+    connectionAuthTokens.set(connection, authToken);
 
-  return { client, db, url };
+    return connection;
+  } catch (error) {
+    const rawMessage =
+      error instanceof Error ? error.message : "Unknown database error";
+    throw new Error(redactDatabaseSecret(rawMessage, authToken));
+  }
 }
 
 export function getDatabaseConnection(): DatabaseConnection {
   const env = getEnv();
   const cached = globalForDb.__nhaiDprDb;
 
-  if (cached && cached.url === env.DATABASE_URL) {
+  if (
+    cached &&
+    cached.url === env.DATABASE_URL &&
+    (!connectionAuthTokens.has(cached) ||
+      connectionAuthTokens.get(cached) === env.DATABASE_AUTH_TOKEN)
+  ) {
     return cached;
   }
 
-  if (cached && cached.url !== env.DATABASE_URL) {
+  if (cached) {
     cached.client.close();
   }
 
@@ -121,13 +154,15 @@ export async function checkDatabaseHealth(
     };
   } catch (error) {
     const latencyMs = Number((performance.now() - startedAt).toFixed(2));
+    const authToken = connectionAuthTokens.get(connection);
+    const rawMessage =
+      error instanceof Error ? error.message : "Unknown database error";
     return {
       connected: false,
       schemaReady: false,
       latencyMs,
       dialect: "sqlite",
-      error:
-        error instanceof Error ? error.message : "Unknown database error",
+      error: redactDatabaseSecret(rawMessage, authToken),
     };
   }
 }

@@ -9,6 +9,8 @@ import {
   startDocumentExtraction,
 } from "@/modules/extraction/service";
 
+export const maxDuration = 60;
+
 export async function GET(
   request: NextRequest,
   context: { params: Promise<{ documentId: string }> }

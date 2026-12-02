@@ -1,5 +1,6 @@
 import type { NextRequest } from "next/server";
 import { formatZodErrors, jsonError, jsonOk } from "@/lib/api-response";
+import { getEnv } from "@/lib/env";
 import { logger } from "@/lib/logger";
 import { handleDocumentApiError } from "@/modules/documents/http-errors";
 import { uploadDocumentMetadataSchema } from "@/modules/documents/schemas";
@@ -31,6 +32,13 @@ export async function POST(
   context: { params: Promise<{ projectId: string }> }
 ) {
   const { projectId } = await context.params;
+
+  if (getEnv().STORAGE_PROVIDER === "s3") {
+    return jsonError(
+      "Direct multipart upload is disabled in remote S3/R2 mode. Initialize upload via /upload-url.",
+      400
+    );
+  }
 
   let formData: FormData;
   try {

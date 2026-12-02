@@ -30,13 +30,19 @@ import type { ListDocumentPagesQuery } from "./schemas";
 import {
   createFileRangeReader,
   createStorageAdapter,
-} from "./storage/local-storage";
+} from "./storage";
 import type { FileStorageAdapter, StorageRangeReader } from "./storage/types";
 import {
+  signDirectUploadToken,
+  verifyDirectUploadToken,
+} from "./upload-token";
+import {
+  assertPdfMagicSignature,
   deriveDocumentTitle,
   DocumentValidationError,
   sanitizeFilename,
   validatePdfUpload,
+  validatePdfUploadMetadata,
   type ValidatedPdfUpload,
 } from "./validation";
 
@@ -93,6 +99,7 @@ export interface DocumentServiceDeps {
   pdfProcessor?: typeof processPdfDocument;
   workspaceRoot?: string;
   approvedDataDir?: string;
+  uploadTokenSecret?: string;
 }
 
 const MANIFEST_FILE_STORAGE_PREFIX = "manifest-file:";
@@ -1297,4 +1304,371 @@ export async function deleteDocumentById(
     deletedId: doc.id,
     fileName: doc.fileName,
   };
+}
+
+export type DirectUploadInitResult =
+  | {
+      mode: "local";
+      uploadEndpoint: string;
+      maxUploadSizeBytes: number;
+    }
+  | {
+      mode: "s3";
+      uploadId: string;
+      uploadUrl: string;
+      method: "PUT";
+      headers: Record<string, string>;
+      expiresAt: string;
+      uploadToken: string;
+      maxUploadSizeBytes: number;
+    };
+
+export async function initDirectDocumentUpload(
+  params: {
+    projectId: string;
+    documentType: DocumentType;
+    title?: string;
+    fileName: string;
+    contentType: string;
+    fileSizeBytes: number;
+  },
+  deps: DocumentServiceDeps = {}
+): Promise<DirectUploadInitResult> {
+  const db = deps.db ?? getDb();
+  const storage = deps.storage ?? createStorageAdapter();
+  const maxUploadSizeBytes =
+    deps.maxUploadSizeBytes ?? getEnv().MAX_UPLOAD_SIZE_BYTES;
+
+  await assertProjectExists(params.projectId, db);
+
+  const meta = validatePdfUploadMetadata({
+    rawFileName: params.fileName,
+    declaredMimeType: params.contentType,
+    fileSizeBytes: params.fileSizeBytes,
+    maxUploadSizeBytes,
+    explicitTitle: params.title,
+  });
+
+  if (!storage.createPresignedUploadUrl) {
+    return {
+      mode: "local",
+      uploadEndpoint: `/api/projects/${params.projectId}/documents`,
+      maxUploadSizeBytes,
+    };
+  }
+
+  const uploadId = randomUUID();
+  const storageKey = `projects/${params.projectId}/${uploadId}.pdf`;
+  const expiresInSeconds = 300;
+
+  const presigned = await storage.createPresignedUploadUrl({
+    storageKey,
+    contentType: meta.mimeType,
+    contentLength: meta.fileSizeBytes,
+    expiresInSeconds,
+  });
+
+  const exp = Math.floor(Date.now() / 1000) + expiresInSeconds;
+  const uploadToken = signDirectUploadToken(
+    {
+      v: 1,
+      uploadId,
+      projectId: params.projectId,
+      storageKey,
+      fileName: meta.safeFileName,
+      title: meta.title,
+      documentType: params.documentType,
+      expectedSizeBytes: meta.fileSizeBytes,
+      expectedContentType: meta.mimeType,
+      exp,
+    },
+    deps.uploadTokenSecret
+  );
+
+  return {
+    mode: "s3",
+    uploadId,
+    uploadUrl: presigned.url,
+    method: presigned.method,
+    headers: presigned.headers,
+    expiresAt: presigned.expiresAt,
+    uploadToken,
+    maxUploadSizeBytes,
+  };
+}
+
+const STREAM_CHECKSUM_MAX_BYTES = 10 * 1024 * 1024;
+const STREAM_CHECKSUM_CHUNK_BYTES = 1024 * 1024;
+
+export async function completeDirectDocumentUpload(
+  params: {
+    projectId: string;
+    uploadToken: string;
+  },
+  deps: DocumentServiceDeps = {}
+): Promise<{ document: PublicDocumentDto; deduplicated: boolean }> {
+  const db = deps.db ?? getDb();
+  const storage = deps.storage ?? createStorageAdapter();
+  const maxUploadSizeBytes =
+    deps.maxUploadSizeBytes ?? getEnv().MAX_UPLOAD_SIZE_BYTES;
+
+  await assertProjectExists(params.projectId, db);
+
+  const tokenPayload = verifyDirectUploadToken(params.uploadToken, {
+    secretOverride: deps.uploadTokenSecret,
+  });
+  if (!tokenPayload) {
+    throw new DocumentValidationError(
+      "Invalid or expired uploadToken.",
+      400,
+      "INVALID_UPLOAD_TOKEN"
+    );
+  }
+
+  if (tokenPayload.projectId !== params.projectId) {
+    throw new DocumentValidationError(
+      "Upload token does not belong to the requested project.",
+      403,
+      "CROSS_PROJECT_UPLOAD_FORBIDDEN"
+    );
+  }
+
+  // Idempotent retry handling: return existing document if already completed.
+  const [existingById] = await db
+    .select()
+    .from(documents)
+    .where(
+      and(
+        eq(documents.id, tokenPayload.uploadId),
+        eq(documents.projectId, params.projectId)
+      )
+    )
+    .limit(1);
+
+  if (existingById) {
+    return {
+      document: toPublicDocument(existingById),
+      deduplicated: true,
+    };
+  }
+
+  if (!storage.stat) {
+    throw new DocumentValidationError(
+      "Configured storage adapter does not support object verification.",
+      500,
+      "STORAGE_STAT_UNSUPPORTED"
+    );
+  }
+
+  const stat = await storage.stat(tokenPayload.storageKey);
+
+  if (stat.sizeBytes <= 0) {
+    throw new DocumentValidationError(
+      "Uploaded object is empty (0 bytes).",
+      400,
+      "EMPTY_FILE"
+    );
+  }
+
+  if (stat.sizeBytes > maxUploadSizeBytes) {
+    throw new DocumentValidationError(
+      `Uploaded object exceeds maximum allowed size (${maxUploadSizeBytes} bytes).`,
+      413,
+      "FILE_TOO_LARGE"
+    );
+  }
+
+  if (stat.sizeBytes !== tokenPayload.expectedSizeBytes) {
+    throw new DocumentValidationError(
+      "Uploaded object size does not match initialized upload metadata.",
+      422,
+      "UPLOAD_SIZE_MISMATCH"
+    );
+  }
+
+  if (stat.contentType) {
+    const normalizedType = stat.contentType.split(";")[0].trim().toLowerCase();
+    if (
+      normalizedType !== "application/pdf" &&
+      normalizedType !== "application/octet-stream"
+    ) {
+      throw new DocumentValidationError(
+        `Uploaded object has unsupported Content-Type "${stat.contentType}".`,
+        415,
+        "UNSUPPORTED_MEDIA_TYPE"
+      );
+    }
+  }
+
+  let sha256Checksum: string;
+  if (storage.openRangeReader) {
+    const reader = await storage.openRangeReader(tokenPayload.storageKey);
+    try {
+      const headerEnd = Math.min(64, stat.sizeBytes);
+      const headerBytes = await reader.readRange(0, headerEnd);
+      assertPdfMagicSignature(headerBytes, tokenPayload.fileName);
+
+      if (stat.sizeBytes <= STREAM_CHECKSUM_MAX_BYTES) {
+        const hasher = createHash("sha256");
+        hasher.update(headerBytes);
+        for (
+          let offset = headerEnd;
+          offset < stat.sizeBytes;
+          offset += STREAM_CHECKSUM_CHUNK_BYTES
+        ) {
+          const end = Math.min(offset + STREAM_CHECKSUM_CHUNK_BYTES, stat.sizeBytes);
+          const chunk = await reader.readRange(offset, end);
+          hasher.update(chunk);
+        }
+        sha256Checksum = hasher.digest("hex");
+      } else {
+        sha256Checksum = createHash("sha256")
+          .update(
+            `s3-object:${tokenPayload.storageKey}:${stat.sizeBytes}:${stat.etag ?? tokenPayload.uploadId}`
+          )
+          .digest("hex");
+      }
+    } finally {
+      await reader.close();
+    }
+  } else {
+    sha256Checksum = createHash("sha256")
+      .update(
+        `s3-object:${tokenPayload.storageKey}:${stat.sizeBytes}:${stat.etag ?? tokenPayload.uploadId}`
+      )
+      .digest("hex");
+  }
+
+  // Reject duplicate checksum within the same project.
+  const [duplicateDoc] = await db
+    .select({ id: documents.id })
+    .from(documents)
+    .where(
+      and(
+        eq(documents.projectId, params.projectId),
+        eq(documents.sha256Checksum, sha256Checksum)
+      )
+    )
+    .limit(1);
+
+  if (duplicateDoc) {
+    await storage.delete(tokenPayload.storageKey).catch(() => {});
+    throw new DuplicateDocumentError(tokenPayload.fileName);
+  }
+
+  const now = new Date().toISOString();
+  const created = await db.transaction(async (tx) => {
+    const [doc] = await tx
+      .insert(documents)
+      .values({
+        id: tokenPayload.uploadId,
+        projectId: params.projectId,
+        title: tokenPayload.title,
+        documentType: tokenPayload.documentType,
+        fileName: tokenPayload.fileName,
+        storageKey: tokenPayload.storageKey,
+        mimeType: "application/pdf",
+        fileSizeBytes: stat.sizeBytes,
+        sha256Checksum,
+        ingestionStatus: "PENDING",
+        createdAt: now,
+        updatedAt: now,
+      })
+      .returning();
+
+    await tx.insert(auditLogs).values({
+      id: randomUUID(),
+      projectId: params.projectId,
+      entityType: "document",
+      entityId: doc.id,
+      action: "DOCUMENT_UPLOADED",
+      actor: "system",
+      metadataJson: JSON.stringify({
+        fileName: doc.fileName,
+        documentType: doc.documentType,
+        fileSizeBytes: doc.fileSizeBytes,
+        sha256Checksum: doc.sha256Checksum,
+        uploadMode: "direct-presigned",
+      }),
+      createdAt: now,
+    });
+
+    return doc;
+  });
+
+  return {
+    document: toPublicDocument(created),
+    deduplicated: false,
+  };
+}
+
+export type DocumentFileAccessResult =
+  | {
+      mode: "presigned-redirect";
+      document: PublicDocumentDto;
+      url: string;
+      expiresAt: string;
+    }
+  | {
+      mode: "range-reader";
+      document: PublicDocumentDto;
+      rangeReader: StorageRangeReader;
+    };
+
+export async function openDocumentFileAccess(
+  documentId: string,
+  options: { projectId?: string; download?: boolean } = {},
+  deps: DocumentServiceDeps = {}
+): Promise<DocumentFileAccessResult> {
+  const db = deps.db ?? getDb();
+  const storage = deps.storage ?? createStorageAdapter();
+  const doc = await getDocumentOrThrow(documentId, db, options.projectId);
+
+  if (doc.storageKey.startsWith(MANIFEST_FILE_STORAGE_PREFIX)) {
+    const manifestFileId = doc.storageKey.slice(
+      MANIFEST_FILE_STORAGE_PREFIX.length
+    );
+    const { filePath } = await resolveManifestPdfFilePath(
+      manifestFileId,
+      doc.projectId,
+      db,
+      deps
+    );
+    const rangeReader = await createFileRangeReader(filePath);
+    return {
+      mode: "range-reader",
+      document: toPublicDocument(doc),
+      rangeReader,
+    };
+  }
+
+  if (storage.createPresignedDownloadUrl) {
+    const signed = await storage.createPresignedDownloadUrl({
+      storageKey: doc.storageKey,
+      fileName: doc.fileName,
+      download: options.download,
+      expiresInSeconds: 120,
+    });
+    return {
+      mode: "presigned-redirect",
+      document: toPublicDocument(doc),
+      url: signed.url,
+      expiresAt: signed.expiresAt,
+    };
+  }
+
+  if (storage.openRangeReader) {
+    const rangeReader = await storage.openRangeReader(doc.storageKey);
+    return {
+      mode: "range-reader",
+      document: toPublicDocument(doc),
+      rangeReader,
+    };
+  }
+
+  throw new DocumentValidationError(
+    "Configured storage adapter does not support range or presigned file access.",
+    500,
+    "STORAGE_ACCESS_UNSUPPORTED"
+  );
 }

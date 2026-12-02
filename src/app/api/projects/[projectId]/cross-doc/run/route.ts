@@ -12,6 +12,8 @@ import {
   withCrossDocProjectLock,
 } from "@/modules/cross-doc/service";
 
+export const maxDuration = 60;
+
 interface RouteContext {
   params: Promise<{ projectId: string }>;
 }

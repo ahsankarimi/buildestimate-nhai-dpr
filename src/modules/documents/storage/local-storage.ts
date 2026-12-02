@@ -8,28 +8,25 @@ import {
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
-import { getEnv } from "@/lib/env";
+import { getEnv, validateStorageConfig } from "@/lib/env";
+import {
+  normalizeSafeStorageKey,
+  StorageConfigurationError,
+  StorageObjectNotFoundError,
+  StoragePathError,
+} from "./errors";
+import { S3CompatibleStorage } from "./s3-storage";
 import type {
   FileStorageAdapter,
+  PutObjectOptions,
   StorageRangeReader,
   StoredObjectMetadata,
 } from "./types";
 
-export class StoragePathError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "StoragePathError";
-  }
-}
-
-export class StorageObjectNotFoundError extends Error {
-  constructor(storageKey: string) {
-    super(`Stored file not found for key "${storageKey}".`);
-    this.name = "StorageObjectNotFoundError";
-  }
-}
+export { StorageObjectNotFoundError, StoragePathError };
 
 export class LocalFileStorage implements FileStorageAdapter {
+  readonly providerName = "local" as const;
   private readonly rootDir: string;
 
   constructor(rootDir?: string) {
@@ -40,18 +37,7 @@ export class LocalFileStorage implements FileStorageAdapter {
   }
 
   private resolveSafePath(storageKey: string): string {
-    if (!storageKey || storageKey.includes("\0")) {
-      throw new StoragePathError("Invalid storage key.");
-    }
-
-    const normalizedKey = storageKey.replaceAll("\\", "/");
-    if (
-      normalizedKey.startsWith("/") ||
-      /^[a-zA-Z]:/.test(normalizedKey) ||
-      normalizedKey.split("/").some((segment) => segment === "..")
-    ) {
-      throw new StoragePathError("Path traversal detected in storage key.");
-    }
+    const normalizedKey = normalizeSafeStorageKey(storageKey);
 
     const resolved = path.resolve(this.rootDir, normalizedKey);
     const relative = path.relative(this.rootDir, resolved);
@@ -67,7 +53,11 @@ export class LocalFileStorage implements FileStorageAdapter {
     return resolved;
   }
 
-  async put(storageKey: string, data: Buffer): Promise<StoredObjectMetadata> {
+  async put(
+    storageKey: string,
+    data: Buffer,
+    options?: PutObjectOptions
+  ): Promise<StoredObjectMetadata> {
     const targetPath = this.resolveSafePath(storageKey);
     await mkdir(path.dirname(targetPath), { recursive: true });
     // Exclusive create flag ensures an existing stored file is never overwritten.
@@ -76,6 +66,7 @@ export class LocalFileStorage implements FileStorageAdapter {
     return {
       storageKey,
       sizeBytes: data.byteLength,
+      ...(options?.contentType ? { contentType: options.contentType } : {}),
     };
   }
 
@@ -201,5 +192,28 @@ export async function createFileRangeReader(
 }
 
 export function createStorageAdapter(rootDir?: string): FileStorageAdapter {
-  return new LocalFileStorage(rootDir);
+  if (rootDir !== undefined) {
+    return new LocalFileStorage(rootDir);
+  }
+
+  const env = getEnv();
+  if (env.STORAGE_PROVIDER === "local") {
+    return new LocalFileStorage(env.STORAGE_ROOT);
+  }
+
+  const issues = validateStorageConfig(env);
+  if (issues.length > 0) {
+    throw new StorageConfigurationError(
+      issues.map((issue) => `${issue.field}: ${issue.message}`).join("; ")
+    );
+  }
+
+  return new S3CompatibleStorage({
+    bucket: env.S3_BUCKET!,
+    region: env.S3_REGION,
+    accessKeyId: env.S3_ACCESS_KEY_ID!,
+    secretAccessKey: env.S3_SECRET_ACCESS_KEY!,
+    endpoint: env.S3_ENDPOINT,
+    forcePathStyle: env.S3_FORCE_PATH_STYLE,
+  });
 }

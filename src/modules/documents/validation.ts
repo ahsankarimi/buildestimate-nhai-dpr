@@ -83,13 +83,18 @@ export interface ValidatedPdfUpload {
   buffer: Buffer;
 }
 
-export function validatePdfUpload(params: {
+export function validatePdfUploadMetadata(params: {
   rawFileName: string;
   declaredMimeType: string;
-  buffer: Buffer;
+  fileSizeBytes: number;
   maxUploadSizeBytes: number;
   explicitTitle?: string | null;
-}): ValidatedPdfUpload {
+}): {
+  safeFileName: string;
+  title: string;
+  mimeType: "application/pdf";
+  fileSizeBytes: number;
+} {
   const safeFileName = sanitizeFilename(params.rawFileName);
   const normalizedMime = params.declaredMimeType.trim().toLowerCase();
 
@@ -101,7 +106,7 @@ export function validatePdfUpload(params: {
     );
   }
 
-  if (params.buffer.byteLength === 0) {
+  if (params.fileSizeBytes <= 0) {
     throw new DocumentValidationError(
       `File "${safeFileName}" is empty (0 bytes).`,
       400,
@@ -109,7 +114,7 @@ export function validatePdfUpload(params: {
     );
   }
 
-  if (params.buffer.byteLength > params.maxUploadSizeBytes) {
+  if (params.fileSizeBytes > params.maxUploadSizeBytes) {
     const maxMb = (params.maxUploadSizeBytes / (1024 * 1024)).toFixed(1);
     throw new DocumentValidationError(
       `File "${safeFileName}" exceeds the configured upload limit of ${maxMb} MB (${params.maxUploadSizeBytes} bytes).`,
@@ -118,10 +123,21 @@ export function validatePdfUpload(params: {
     );
   }
 
-  // Verify actual PDF magic signature rather than trusting file extension.
-  const headerSlice = params.buffer
-    .subarray(0, Math.min(1024, params.buffer.byteLength))
-    .toString("latin1");
+  return {
+    safeFileName,
+    title: deriveDocumentTitle(safeFileName, params.explicitTitle),
+    mimeType: "application/pdf",
+    fileSizeBytes: params.fileSizeBytes,
+  };
+}
+
+export function assertPdfMagicSignature(
+  headerBytes: Uint8Array,
+  safeFileName: string
+): void {
+  const headerSlice = Buffer.from(
+    headerBytes.subarray(0, Math.min(1024, headerBytes.byteLength))
+  ).toString("latin1");
   const trimmedHeader = headerSlice.replace(/^\uFEFF/, "").trimStart();
 
   if (!trimmedHeader.startsWith("%PDF-")) {
@@ -131,12 +147,31 @@ export function validatePdfUpload(params: {
       "INVALID_PDF_SIGNATURE"
     );
   }
+}
+
+export function validatePdfUpload(params: {
+  rawFileName: string;
+  declaredMimeType: string;
+  buffer: Buffer;
+  maxUploadSizeBytes: number;
+  explicitTitle?: string | null;
+}): ValidatedPdfUpload {
+  const meta = validatePdfUploadMetadata({
+    rawFileName: params.rawFileName,
+    declaredMimeType: params.declaredMimeType,
+    fileSizeBytes: params.buffer.byteLength,
+    maxUploadSizeBytes: params.maxUploadSizeBytes,
+    explicitTitle: params.explicitTitle,
+  });
+
+  // Verify actual PDF magic signature rather than trusting file extension.
+  assertPdfMagicSignature(params.buffer, meta.safeFileName);
 
   const tailOffset = Math.max(0, params.buffer.byteLength - 2048);
   const tailSlice = params.buffer.subarray(tailOffset).toString("latin1");
   if (!tailSlice.includes("%%EOF")) {
     throw new DocumentValidationError(
-      `File "${safeFileName}" appears corrupted or truncated (missing %%EOF trailer).`,
+      `File "${meta.safeFileName}" appears corrupted or truncated (missing %%EOF trailer).`,
       400,
       "CORRUPTED_PDF"
     );
@@ -147,10 +182,7 @@ export function validatePdfUpload(params: {
     .digest("hex");
 
   return {
-    safeFileName,
-    title: deriveDocumentTitle(safeFileName, params.explicitTitle),
-    mimeType: "application/pdf",
-    fileSizeBytes: params.buffer.byteLength,
+    ...meta,
     sha256Checksum,
     buffer: params.buffer,
   };

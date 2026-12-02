@@ -5,6 +5,8 @@ import { handleDocumentApiError } from "@/modules/documents/http-errors";
 import { processDocumentBodySchema } from "@/modules/documents/schemas";
 import { processDocumentById } from "@/modules/documents/service";
 
+export const maxDuration = 60;
+
 export async function POST(
   request: NextRequest,
   context: { params: Promise<{ documentId: string }> }

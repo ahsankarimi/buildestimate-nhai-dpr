@@ -8,7 +8,11 @@ import {
   DuplicateDocumentError,
   ProjectNotFoundError,
 } from "./service";
-import { StorageObjectNotFoundError } from "./storage/local-storage";
+import {
+  StorageConfigurationError,
+  StorageObjectNotFoundError,
+  StorageProviderError,
+} from "./storage";
 import { DocumentValidationError } from "./validation";
 
 export function handleDocumentApiError(
@@ -37,6 +41,12 @@ export function handleDocumentApiError(
   }
   if (error instanceof StorageObjectNotFoundError) {
     return jsonError("Stored PDF file could not be found.", 404);
+  }
+  if (error instanceof StorageConfigurationError) {
+    return jsonError("Object storage service is not configured.", 503);
+  }
+  if (error instanceof StorageProviderError) {
+    return jsonError("Object storage provider request failed.", 502);
   }
 
   logger.error(fallbackMessage, {

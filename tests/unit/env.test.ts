@@ -20,12 +20,54 @@ describe("parseEnv", () => {
       DATABASE_AUTH_TOKEN: "sample-token-value",
       LOG_LEVEL: "debug",
       NODE_ENV: "production",
+      DEMO_ACCESS_PASSWORD: "Strong-Demo-Password-2026!",
+      DEMO_SESSION_SECRET: "0123456789abcdef0123456789abcdef0123456789abcdef",
     });
 
     expect(env.DATABASE_URL).toBe("libsql://example-db.turso.io");
     expect(env.DATABASE_AUTH_TOKEN).toBe("sample-token-value");
     expect(env.LOG_LEVEL).toBe("debug");
     expect(env.NODE_ENV).toBe("production");
+  });
+
+  it("throws when remote libsql or https URL is missing DATABASE_AUTH_TOKEN", () => {
+    expect(() =>
+      parseEnv({
+        DATABASE_URL: "libsql://example-db.turso.io",
+      })
+    ).toThrow(/DATABASE_AUTH_TOKEN/i);
+
+    expect(() =>
+      parseEnv({
+        DATABASE_URL: "https://example-db.turso.io",
+        DATABASE_AUTH_TOKEN: "   ",
+      })
+    ).toThrow(/DATABASE_AUTH_TOKEN/i);
+  });
+
+  it("rejects malformed remote libSQL URLs without hostname", () => {
+    expect(() =>
+      parseEnv({
+        DATABASE_URL: "libsql://",
+        DATABASE_AUTH_TOKEN: "sample-token-value",
+      })
+    ).toThrow(/DATABASE_URL/i);
+  });
+
+  it("never exposes DATABASE_AUTH_TOKEN in parseEnv error messages", () => {
+    const secretToken = "super-secret-turso-token-12345";
+    let caughtMessage = "";
+    try {
+      parseEnv({
+        DATABASE_URL: "postgres://invalid-host/db",
+        DATABASE_AUTH_TOKEN: secretToken,
+      });
+    } catch (error) {
+      caughtMessage = error instanceof Error ? error.message : String(error);
+    }
+
+    expect(caughtMessage).toContain("DATABASE_URL");
+    expect(caughtMessage).not.toContain(secretToken);
   });
 
   it("throws when DATABASE_URL is missing or empty", () => {

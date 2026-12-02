@@ -9,6 +9,8 @@ import {
 import { exportDprReportToXlsx } from "@/modules/reports/xlsx-exporter";
 import { invalidUuidResponse, parseUuidParam } from "@/modules/review-dashboard/route-helpers";
 
+export const maxDuration = 60;
+
 interface RouteContext {
   params: Promise<{ projectId: string }>;
 }

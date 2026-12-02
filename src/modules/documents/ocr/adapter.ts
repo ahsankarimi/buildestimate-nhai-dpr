@@ -91,18 +91,27 @@ function parseTesseractTsv(tsv: string): {
   };
 }
 
+export function isServerlessRuntime(
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  return Boolean(env.VERCEL || env.AWS_LAMBDA_FUNCTION_NAME);
+}
+
 export class TesseractCliOcrAdapter implements OcrAdapter {
   private readonly provider: "auto" | "tesseract-cli" | "disabled";
   private readonly language: string;
+  private readonly serverless: boolean;
   private cachedAvailability?: OcrAvailability;
 
   constructor(options?: {
     provider?: "auto" | "tesseract-cli" | "disabled";
     language?: string;
+    serverless?: boolean;
   }) {
     const env = options?.provider && options?.language ? null : getEnv();
     this.provider = options?.provider ?? env!.OCR_PROVIDER;
     this.language = options?.language ?? env!.OCR_LANGUAGE;
+    this.serverless = options?.serverless ?? isServerlessRuntime();
   }
 
   async getAvailability(): Promise<OcrAvailability> {
@@ -116,6 +125,19 @@ export class TesseractCliOcrAdapter implements OcrAdapter {
         provider: "disabled",
         language: this.language,
         reason: "OCR is disabled via OCR_PROVIDER=disabled.",
+      };
+      return this.cachedAvailability;
+    }
+
+    if (this.serverless) {
+      this.cachedAvailability = {
+        available: false,
+        provider: this.provider === "tesseract-cli" ? "tesseract-cli" : "disabled",
+        language: this.language,
+        reason:
+          this.provider === "tesseract-cli"
+            ? "OCR_PROVIDER=tesseract-cli is unavailable in serverless runtime because local tesseract and pdftoppm binaries are not present."
+            : "Local Tesseract/Poppler OCR binaries are unavailable in serverless runtime. Set OCR_PROVIDER=disabled or configure an external OCR worker.",
       };
       return this.cachedAvailability;
     }

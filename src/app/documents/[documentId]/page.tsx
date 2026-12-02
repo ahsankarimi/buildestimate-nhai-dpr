@@ -2,6 +2,12 @@ import { notFound } from "next/navigation";
 import { connection } from "next/server";
 import { Suspense } from "react";
 import { DocumentViewerClient } from "@/components/documents/DocumentViewerClient";
+import { getEnv } from "@/lib/env";
+import {
+  isAllowedPublicProjectId,
+  isPublicInteractiveDemoActive,
+  isRequestAuthenticatedSession,
+} from "@/lib/public-demo";
 import {
   DocumentNotFoundError,
   getDocumentPages,
@@ -34,6 +40,15 @@ async function DocumentViewerLoader({
       notFound();
     }
     throw error;
+  }
+
+  const env = getEnv();
+  if (
+    isPublicInteractiveDemoActive(env) &&
+    !(await isRequestAuthenticatedSession()) &&
+    !isAllowedPublicProjectId(result.document.projectId, env)
+  ) {
+    notFound();
   }
 
   return (

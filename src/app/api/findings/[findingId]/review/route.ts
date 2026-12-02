@@ -1,6 +1,9 @@
+import { eq } from "drizzle-orm";
 import type { NextRequest } from "next/server";
 import { getDb } from "@/db";
+import { validationFindings } from "@/db/schema/validation";
 import { formatZodErrors, jsonError, jsonOk } from "@/lib/api-response";
+import { enforcePublicProjectScope } from "@/lib/public-demo";
 import {
   handleValidationRouteError,
   invalidUuidResponse,
@@ -25,6 +28,33 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
     const scopedProject = parseRequiredProjectIdQuery(request);
     if (!scopedProject.ok) {
       return scopedProject.response;
+    }
+
+    const queryScopeGuard = await enforcePublicProjectScope({
+      request,
+      projectId: scopedProject.projectId,
+      mode: "write",
+    });
+    if (queryScopeGuard) {
+      return queryScopeGuard;
+    }
+
+    const db = getDb();
+    const [existingFinding] = await db
+      .select({ projectId: validationFindings.projectId })
+      .from(validationFindings)
+      .where(eq(validationFindings.id, validId))
+      .limit(1);
+
+    if (existingFinding) {
+      const entityScopeGuard = await enforcePublicProjectScope({
+        request,
+        projectId: existingFinding.projectId,
+        mode: "write",
+      });
+      if (entityScopeGuard) {
+        return entityScopeGuard;
+      }
     }
 
     let body: unknown;

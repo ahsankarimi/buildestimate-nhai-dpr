@@ -1,6 +1,14 @@
 import type { NextRequest } from "next/server";
+import { getDb } from "@/db";
 import { formatZodErrors, jsonError, jsonOk } from "@/lib/api-response";
+import { getEnv } from "@/lib/env";
 import { logger } from "@/lib/logger";
+import {
+  isAllowedPublicProjectId,
+  isPublicInteractiveDemoActive,
+  isRequestAuthenticatedSession,
+} from "@/lib/public-demo";
+import { ensureSandboxInitialized } from "@/modules/demo-sandbox/service";
 import {
   createProjectSchema,
   listProjectsQuerySchema,
@@ -32,7 +40,44 @@ export async function GET(request: NextRequest) {
       );
     }
 
+    const env = getEnv();
+    const isPublicDemo =
+      isPublicInteractiveDemoActive(env) &&
+      !(await isRequestAuthenticatedSession(request));
+
+    if (isPublicDemo) {
+      await ensureSandboxInitialized(getDb());
+    }
+
     const result = await listProjects(parsedQuery.data);
+
+    if (isPublicDemo) {
+      const visibleProjects = result.projects.filter((project) =>
+        isAllowedPublicProjectId(project.id, env)
+      );
+      return jsonOk(
+        {
+          ...result,
+          projects: visibleProjects,
+          total: visibleProjects.length,
+          summary: {
+            totalProjects: visibleProjects.length,
+            activeProjects: visibleProjects.filter((p) => p.status === "ACTIVE")
+              .length,
+            totalCorridorKm: visibleProjects.reduce(
+              (sum, p) => sum + p.corridorLengthKm,
+              0
+            ),
+            totalEstimatedCostCr: visibleProjects.reduce(
+              (sum, p) => sum + (p.estimatedCostCr ?? 0),
+              0
+            ),
+          },
+        },
+        200
+      );
+    }
+
     return jsonOk(result, 200);
   } catch (error) {
     logger.error("Failed to list DPR projects", {

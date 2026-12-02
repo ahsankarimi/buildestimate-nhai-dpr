@@ -1,6 +1,7 @@
 import type { NextRequest } from "next/server";
 import { getDb } from "@/db";
 import { jsonOk } from "@/lib/api-response";
+import { enforcePublicProjectScope } from "@/lib/public-demo";
 import {
   handleValidationRouteError,
   invalidUuidResponse,
@@ -24,6 +25,15 @@ export async function GET(request: NextRequest, context: RouteContext) {
     const scopedProject = parseRequiredProjectIdQuery(request);
     if (!scopedProject.ok) {
       return scopedProject.response;
+    }
+
+    const scopeGuard = await enforcePublicProjectScope({
+      request,
+      projectId: scopedProject.projectId,
+      mode: "read",
+    });
+    if (scopeGuard) {
+      return scopeGuard;
     }
 
     const result = await getFindingDetails(

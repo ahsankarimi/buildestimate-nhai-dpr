@@ -7,6 +7,10 @@ import {
   verifyDemoSessionToken,
 } from "@/lib/auth";
 import { getEnv } from "@/lib/env";
+import {
+  evaluatePublicDemoRequest,
+  extractClientIp,
+} from "@/lib/public-demo";
 
 const PUBLIC_API_PATHS = new Set([
   "/api/auth/login",
@@ -88,11 +92,32 @@ export async function proxy(request: NextRequest) {
   }
 
   if (!session) {
+    const publicEval = evaluatePublicDemoRequest(
+      pathname,
+      request.method,
+      env,
+      extractClientIp(request)
+    );
+    if (publicEval.allowed) {
+      return NextResponse.next();
+    }
+
     if (isApiPath(pathname)) {
+      const headers: Record<string, string> = { "Cache-Control": "no-store" };
+      if (publicEval.retryAfterSeconds) {
+        headers["Retry-After"] = String(publicEval.retryAfterSeconds);
+      }
       return NextResponse.json(
-        { error: "Authentication required." },
-        { status: 401, headers: { "Cache-Control": "no-store" } }
+        { error: publicEval.reason ?? "Authentication required." },
+        { status: publicEval.status, headers }
       );
+    }
+
+    if (publicEval.status === 403) {
+      return new NextResponse(publicEval.reason ?? "Forbidden.", {
+        status: 403,
+        headers: { "Cache-Control": "no-store" },
+      });
     }
 
     const nextTarget = sanitizeRedirectPath(`${pathname}${search}`);

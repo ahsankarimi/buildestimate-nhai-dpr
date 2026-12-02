@@ -1,18 +1,56 @@
 import { connection } from "next/server";
 import { Suspense } from "react";
 import { DprDashboard } from "@/components/dashboard/DprDashboard";
-import { checkDatabaseHealth } from "@/db";
+import { checkDatabaseHealth, getDb } from "@/db";
 import { getEnv } from "@/lib/env";
+import {
+  isAllowedPublicProjectId,
+  isPublicInteractiveDemoActive,
+  isRequestAuthenticatedSession,
+} from "@/lib/public-demo";
+import { ensureSandboxInitialized } from "@/modules/demo-sandbox/service";
 import { listProjects } from "@/modules/projects/service";
 
 async function DashboardDataShell() {
   await connection();
 
   const env = getEnv();
-  const [health, listing] = await Promise.all([
+  const isPublicDemo =
+    isPublicInteractiveDemoActive(env) && !(await isRequestAuthenticatedSession());
+
+  if (isPublicDemo) {
+    await ensureSandboxInitialized(getDb());
+  }
+
+  const [health, rawListing] = await Promise.all([
     checkDatabaseHealth(),
     listProjects({ limit: 50, offset: 0 }),
   ]);
+
+  const listing = isPublicDemo
+    ? (() => {
+        const projects = rawListing.projects.filter((p) =>
+          isAllowedPublicProjectId(p.id, env)
+        );
+        return {
+          ...rawListing,
+          projects,
+          total: projects.length,
+          summary: {
+            totalProjects: projects.length,
+            activeProjects: projects.filter((p) => p.status === "ACTIVE").length,
+            totalCorridorKm: projects.reduce(
+              (sum, p) => sum + p.corridorLengthKm,
+              0
+            ),
+            totalEstimatedCostCr: projects.reduce(
+              (sum, p) => sum + (p.estimatedCostCr ?? 0),
+              0
+            ),
+          },
+        };
+      })()
+    : rawListing;
 
   const initialHealth = {
     status: (health.connected && health.schemaReady ? "ok" : "degraded") as

@@ -1,6 +1,7 @@
 import type { NextRequest } from "next/server";
 import { formatZodErrors, jsonError, jsonOk } from "@/lib/api-response";
 import { logger } from "@/lib/logger";
+import { enforcePublicProjectScope } from "@/lib/public-demo";
 import { handleDocumentApiError } from "@/modules/documents/http-errors";
 import { documentOwnershipQuerySchema } from "@/modules/documents/schemas";
 import {
@@ -28,6 +29,14 @@ export async function GET(
 
   try {
     const document = await getDocumentDetails(documentId, parsedQuery.data);
+    const scopeGuard = await enforcePublicProjectScope({
+      request,
+      projectId: document.projectId,
+      mode: "read",
+    });
+    if (scopeGuard) {
+      return scopeGuard;
+    }
     return jsonOk({ document }, 200);
   } catch (error) {
     return handleDocumentApiError(error, "Failed to load document details.");

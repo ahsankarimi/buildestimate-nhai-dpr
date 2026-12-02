@@ -2,6 +2,12 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 
+export const DEFAULT_CANONICAL_PROJECT_ID =
+  "81cac681-a30f-440d-8330-443059aa49e8";
+export const DEFAULT_SANDBOX_PROJECT_ID =
+  "d0000000-0000-4000-8000-000000000002";
+
+const VERCEL_ENVS = ["production", "preview", "development"] as const;
 const LOG_LEVELS = ["debug", "info", "warn", "error"] as const;
 const OCR_PROVIDERS = ["auto", "tesseract-cli", "disabled"] as const;
 const STORAGE_PROVIDERS = ["local", "s3", "disabled"] as const;
@@ -381,6 +387,21 @@ const envSchema = z
       .trim()
       .optional()
       .transform((value) => (value && value.length > 0 ? value : undefined)),
+    PUBLIC_INTERACTIVE_DEMO: z
+      .enum(["true", "false"])
+      .default("false")
+      .transform((value) => value === "true"),
+    VERCEL_ENV: z
+      .enum(VERCEL_ENVS)
+      .optional(),
+    PUBLIC_CANONICAL_PROJECT_ID: z
+      .string()
+      .uuid()
+      .default(DEFAULT_CANONICAL_PROJECT_ID),
+    PUBLIC_SANDBOX_PROJECT_ID: z
+      .string()
+      .uuid()
+      .default(DEFAULT_SANDBOX_PROJECT_ID),
   })
   .superRefine((data, ctx) => {
     const dbError = validateDatabaseConfig(
@@ -411,6 +432,15 @@ const envSchema = z
         code: z.ZodIssueCode.custom,
         path: [authIssue.field],
         message: authIssue.message,
+      });
+    }
+
+    if (data.PUBLIC_CANONICAL_PROJECT_ID === data.PUBLIC_SANDBOX_PROJECT_ID) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["PUBLIC_SANDBOX_PROJECT_ID"],
+        message:
+          "PUBLIC_SANDBOX_PROJECT_ID must be distinct from PUBLIC_CANONICAL_PROJECT_ID.",
       });
     }
   });

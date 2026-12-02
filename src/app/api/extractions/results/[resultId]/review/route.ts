@@ -1,6 +1,10 @@
+import { eq } from "drizzle-orm";
 import type { NextRequest } from "next/server";
+import { getDb } from "@/db";
+import { extractionResults } from "@/db/schema/extraction";
 import { formatZodErrors, jsonError, jsonOk } from "@/lib/api-response";
 import { logger } from "@/lib/logger";
+import { enforcePublicProjectScope } from "@/lib/public-demo";
 import { documentOwnershipQuerySchema } from "@/modules/documents/schemas";
 import { handleExtractionApiError } from "@/modules/extraction/http-errors";
 import { reviewExtractionSchema } from "@/modules/extraction/schemas";
@@ -41,6 +45,22 @@ export async function PATCH(
   }
 
   try {
+    const db = getDb();
+    const [existingResult] = await db
+      .select({ projectId: extractionResults.projectId })
+      .from(extractionResults)
+      .where(eq(extractionResults.id, resultId))
+      .limit(1);
+
+    const scopeGuard = await enforcePublicProjectScope({
+      request,
+      projectId: existingResult?.projectId ?? parsedQuery.data.projectId,
+      mode: "write",
+    });
+    if (scopeGuard) {
+      return scopeGuard;
+    }
+
     const updated = await reviewExtractionResult(resultId, {
       action: parsedBody.data.action,
       editedValue: parsedBody.data.editedValue,

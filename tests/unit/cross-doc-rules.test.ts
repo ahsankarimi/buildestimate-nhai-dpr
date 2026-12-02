@@ -4,6 +4,10 @@ import {
   AUTHORITATIVE_BOQ_MAPPINGS,
   evaluateCrossDocRules,
 } from "@/modules/cross-doc/rules";
+import type {
+  CrossDocEvidenceCandidate,
+  CrossDocSheetCoverage,
+} from "@/modules/cross-doc/types";
 import type { KmzAdapterResult } from "@/modules/cross-doc/adapters/kmz-adapter";
 import type { ManifestAdapterResult } from "@/modules/cross-doc/adapters/manifest-adapter";
 import type { PptxAdapterResult } from "@/modules/cross-doc/adapters/pptx-adapter";
@@ -414,5 +418,206 @@ describe("cross-doc deterministic rules", () => {
     const sub1 = findings.find((f) => f.dedupKey === "XDOC-BOQ-001:boq-sub-1");
     expect(sub1?.classification).toBe("CONFIRMED_DISCREPANCY");
     expect(sub1?.severity).toBe("HIGH");
+  });
+
+  it("does not emit false XDOC-STR-001 when Schedule B/C/D are parsed, detects genuinely missing schedules, and links partial-scan/HCR evidence", () => {
+    const project = {
+      id: "p1",
+      projectCode: "NHAI-753B",
+      name: "NH-753B",
+      highwayNumber: "NH-753B",
+      state: "Gujarat",
+      corridorLengthKm: 56.23,
+      projectType: "HAM" as const,
+      dprStage: "IN_REVIEW" as const,
+      consultantName: null,
+      estimatedCostCr: null,
+      status: "ACTIVE" as const,
+      createdAt: "2026-11-30T00:00:00Z",
+      updatedAt: "2026-11-30T00:00:00Z",
+    };
+    const identityResolution = resolveCrossDocIdentity(project, [
+      {
+        sourceKind: "PPTX",
+        sourceLabel: "PPTX",
+        sourceRecordId: "s1",
+        highwayCodes: ["NH-753B"],
+        rawHighwayText: "NH-753B",
+        states: ["Gujarat"],
+        rawStateText: "Gujarat",
+        isCorroboratingGeographyOnly: false,
+        isTemplateArtifactSuspect: false,
+        lineageNote: "PPTX",
+      },
+    ]);
+    const baseInput = {
+      identityResolution,
+      manifest: {
+        project,
+        evidence: [] as CrossDocEvidenceCandidate[],
+        identitySignals: [],
+        pdfStats: {
+          totalPdfManifestEntries: 4,
+          parsedPdfCount: 3,
+          missingPdfCount: 1,
+        },
+        parsedPdfFileNames: [
+          "Schedule B (NH-753B).pdf",
+          "Schedule C (NH-753B).pdf",
+          "Schedule D (NH-753B).pdf",
+        ],
+      },
+      xlsx: {
+        evidence: [] as CrossDocEvidenceCandidate[],
+        identitySignals: [],
+        sheetCoverages: [] as CrossDocSheetCoverage[],
+        totalFormulaErrorCells: 0,
+        hiddenSheetCount: 0,
+        recapHamRows: [],
+        hcrChainage: {
+          startStationRaw: null as string | null,
+          startStationMeters: null as number | null,
+          endStationObservedRaw: null as string | null,
+          endStationObservedMeters: null as number | null,
+          observedLastGeometryRow: null as number | null,
+          coverageStatus: null as "PARTIAL" | "COMPLETE" | null,
+          laneCount: null as number | null,
+        },
+      },
+      pptx: {
+        evidence: [],
+        identitySignals: [],
+        corridorLengthsKm: [],
+        slideChainageRange: {
+          rawText: null,
+          startMeters: null,
+          endMeters: null,
+          candidateKey: null,
+        },
+        boqTableRows: [],
+        structureRowCount: 5,
+      },
+      kmz: {
+        evidence: [],
+        identitySignals: [],
+        totalZeroOriginTuples: 0,
+        hasRawRangeInf: false,
+        boundingBox: {
+          minLon: null,
+          maxLon: null,
+          minLat: null,
+          maxLat: null,
+        },
+      },
+    };
+    baseInput.manifest.evidence.push({
+      candidateKey: "pdf_missing:drawing-1",
+      sourceKind: "PDF_MISSING",
+      sourceRecordId: "mf-draw-1",
+      sourceRevision: "2026-11-30T00:00:00Z",
+      sourceLocation: {
+        sourceType: "PDF_MISSING",
+        table: "dataset_manifest_files",
+        recordId: "mf-draw-1",
+        fileName: "NH 753B - Plan & Profile.pdf",
+      },
+      domainCategory: "PROJECT_METADATA",
+      scopeKey: "pdf_missing",
+      originalValue: "NH 753B - Plan & Profile.pdf",
+      normalizedValue: "EXCEEDS_50MB_UPLOAD_CAP",
+      normalizedUnit: "bytes",
+      extractionStatus: "MISSING",
+      provenanceHash: "h-draw-1",
+    });
+    baseInput.pptx.structureRowCount = 5;
+    baseInput.xlsx.sheetCoverages.push({
+      worksheetId: "ws-hcr",
+      workbookId: "wb-1",
+      fileName: "Curve.xlsx",
+      sheetName: "HCR ",
+      totalRows: 5000,
+      scannedRows: 2000,
+      omittedRows: 3000,
+      coverageStatus: "PARTIAL",
+    });
+    baseInput.xlsx.evidence.push(
+      {
+        candidateKey: "xlsx:ws-hcr:partial_coverage",
+        sourceKind: "XLSX",
+        sourceRecordId: "ws-hcr",
+        sourceRevision: "2026-11-30T00:00:00Z",
+        sourceLocation: {
+          sourceType: "XLSX",
+          table: "xlsx_worksheets",
+          recordId: "ws-hcr",
+          sheetName: "HCR ",
+        },
+        domainCategory: "SOURCE_QUALITY",
+        scopeKey: "xlsx_sheet_partial_coverage",
+        originalValue: "HCR : 2000/5000 rows",
+        normalizedValue: "2000",
+        normalizedUnit: "rows",
+        extractionStatus: "PARTIAL",
+        provenanceHash: "h-cov-1",
+      },
+      {
+        candidateKey: "xlsx:ws-hcr:observed_end_station",
+        sourceKind: "XLSX",
+        sourceRecordId: "ws-hcr",
+        sourceRevision: "2026-11-30T00:00:00Z",
+        sourceLocation: {
+          sourceType: "XLSX",
+          table: "xlsx_sheet_rows",
+          recordId: "ws-hcr",
+          sheetName: "HCR ",
+          rowNumber: 2000,
+        },
+        domainCategory: "ALIGNMENT_CHAINAGE",
+        scopeKey: "xlsx_hcr_observed_end_station",
+        originalValue: "172+898.01",
+        normalizedValue: "172898.01",
+        normalizedUnit: "m",
+        extractionStatus: "PARTIAL",
+        provenanceHash: "h-end-1",
+      }
+    );
+    baseInput.xlsx.hcrChainage = {
+      startStationRaw: "116+670.00",
+      startStationMeters: 116670,
+      endStationObservedRaw: "172+898.01",
+      endStationObservedMeters: 172898.01,
+      observedLastGeometryRow: 2000,
+      coverageStatus: "PARTIAL",
+      laneCount: 4,
+    };
+
+    const findingsAllSchedules = evaluateCrossDocRules(baseInput);
+    expect(findingsAllSchedules.some((f) => f.ruleCode === "XDOC-STR-001")).toBe(false);
+    expect(findingsAllSchedules.some((f) => f.ruleCode === "XDOC-META-002")).toBe(true);
+
+    const partialQual = findingsAllSchedules.find(
+      (f) => f.dedupKey === "XDOC-QUAL-001:partial:ws-hcr"
+    );
+    expect(partialQual?.evidenceLinks).toEqual([
+      { candidateKey: "xlsx:ws-hcr:partial_coverage", role: "PRIMARY" },
+    ]);
+
+    const chFinding = findingsAllSchedules.find(
+      (f) => f.dedupKey === "XDOC-CH-001:dpr_span_partial"
+    );
+    expect(chFinding?.evidenceLinks).toContainEqual({
+      candidateKey: "xlsx:ws-hcr:observed_end_station",
+      role: "COUNTERPART",
+    });
+
+    baseInput.manifest.parsedPdfFileNames = [
+      "Schedule B (NH-753B).pdf",
+      "Schedule D (NH-753B).pdf",
+    ];
+    const findingsMissingC = evaluateCrossDocRules(baseInput);
+    const strFinding = findingsMissingC.find((f) => f.ruleCode === "XDOC-STR-001");
+    expect(strFinding).toBeDefined();
+    expect(strFinding?.title).toContain("Schedule C");
+    expect(strFinding?.title).not.toContain("Schedule B");
   });
 });

@@ -74,7 +74,37 @@ const envSchema = z.object({
     .int()
     .min(0)
     .max(6)
-    .default(2),
+    .default(1),
+  GEMINI_MAX_RPM: z.coerce
+    .number()
+    .int()
+    .min(0)
+    .max(1000)
+    .default(3),
+  GEMINI_RETRY_BASE_DELAY_MS: z.coerce
+    .number()
+    .int()
+    .min(0)
+    .max(60_000)
+    .default(2_000),
+  GEMINI_RETRY_MAX_DELAY_MS: z.coerce
+    .number()
+    .int()
+    .min(1000)
+    .max(300_000)
+    .default(60_000),
+  EXTRACTION_CONSECUTIVE_429_ABORT_THRESHOLD: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(20)
+    .default(3),
+  EXTRACTION_MAX_REQUESTS_PER_RUN: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(500)
+    .default(10),
   EXTRACTION_CHUNK_MAX_PAGES: z.coerce
     .number()
     .int()

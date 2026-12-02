@@ -25,6 +25,7 @@ export interface ManifestAdapterResult {
     parsedPdfCount: number;
     missingPdfCount: number;
   };
+  parsedPdfFileNames?: string[];
 }
 
 function hashProvenance(payload: unknown): string {
@@ -234,10 +235,12 @@ export async function collectManifestEvidence(
 
   const parsedChecksums = new Set<string>();
   const docStatusByChecksum = new Map<string, string>();
+  const parsedPdfFileNames: string[] = [];
   for (const doc of projectDocs) {
     docStatusByChecksum.set(doc.sha256Checksum, doc.ingestionStatus);
     if (doc.ingestionStatus === "PARSED") {
       parsedChecksums.add(doc.sha256Checksum);
+      parsedPdfFileNames.push(doc.fileName);
     }
   }
 
@@ -332,5 +335,6 @@ export async function collectManifestEvidence(
       parsedPdfCount,
       missingPdfCount,
     },
+    parsedPdfFileNames,
   };
 }

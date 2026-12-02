@@ -3,6 +3,7 @@ import { jsonError } from "@/lib/api-response";
 import { logger } from "@/lib/logger";
 import {
   DocumentNotFoundError,
+  DocumentProcessingConflictError,
   DocumentProcessingError,
   DuplicateDocumentError,
   ProjectNotFoundError,
@@ -26,6 +27,9 @@ export function handleDocumentApiError(
     return jsonError(error.message, 404);
   }
   if (error instanceof DuplicateDocumentError) {
+    return jsonError(error.message, 409);
+  }
+  if (error instanceof DocumentProcessingConflictError) {
     return jsonError(error.message, 409);
   }
   if (error instanceof DocumentProcessingError) {

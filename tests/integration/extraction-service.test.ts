@@ -19,12 +19,15 @@ import {
   uploadDocumentsToProject,
 } from "@/modules/documents/service";
 import { LocalFileStorage } from "@/modules/documents/storage/local-storage";
-import type {
-  ExtractChunkParams,
-  ExtractionLlmClient,
+import {
+  GeminiExtractionClient,
+  GeminiRateLimitError,
+  type ExtractChunkParams,
+  type ExtractionLlmClient,
 } from "@/modules/extraction/gemini-client";
 import { PROMPT_VERSION, SCHEMA_VERSION } from "@/modules/extraction/schemas";
 import {
+  ChunkSignatureMismatchError,
   ExtractionPreconditionError,
   getExtractionResultDetails,
   listProjectExtractions,
@@ -695,5 +698,365 @@ describe("Module 3 Extraction Pipeline & Human Review (Integration)", () => {
     expect(repeat.duplicatePrevented).toBe(true);
     expect(repeat.job.id).toBe(completed.job.id);
     expect(repeatCalls).toHaveLength(0);
+  });
+
+  it("enforces sequential request pacing across chunks via GeminiExtractionClient maxRpm", async () => {
+    const richPdf = await createRichMultiPageDprPdf();
+    const [richDoc] = await uploadDocumentsToProject(
+      {
+        projectId,
+        documentType: "MAIN_REPORT",
+        files: [
+          { name: "paced-extraction.pdf", type: "application/pdf", buffer: richPdf },
+        ],
+      },
+      docDeps()
+    );
+    await processDocumentById(richDoc.id, { projectId }, docDeps());
+
+    const callTimestamps: number[] = [];
+    const pacedClient = new GeminiExtractionClient({
+      apiKey: "test-key",
+      maxRetries: 0,
+      baseRetryDelayMs: 0,
+      maxRpm: 1200, // 50ms minimum interval between sequential requests
+      generateFn: async () => {
+        callTimestamps.push(Date.now());
+        return JSON.stringify({
+          BOQ_INFORMATION: {
+            items: [
+              {
+                extractedValue: {
+                  itemNumber: "1.01",
+                  morthSpecRef: "301.1",
+                  description: "Clearing and Grubbing",
+                  unit: "Ha",
+                  quantity: 125.5,
+                  rate: 45200,
+                  amount: 5672600,
+                },
+                sourceDocumentId: richDoc.id,
+                sourcePageNumber: 2,
+                evidenceSnippet:
+                  "Item 1.01 MoRTH 301.1 Clearing and Grubbing Unit Ha Qty 125.50 Rate 45200 Amount 5672600",
+                confidence: 0.95,
+                extractionStatus: "EXTRACTED",
+              },
+            ],
+          },
+        });
+      },
+    });
+
+    const res = await startDocumentExtraction(
+      richDoc.id,
+      { projectId, categories: ["BOQ_INFORMATION"] },
+      { db: conn.db, llmClient: pacedClient, chunkMaxPages: 2 }
+    );
+
+    expect(res.job.status).toBe("COMPLETED");
+    expect(callTimestamps).toHaveLength(3);
+    expect(callTimestamps[1] - callTimestamps[0]).toBeGreaterThanOrEqual(40);
+    expect(callTimestamps[2] - callTimestamps[1]).toBeGreaterThanOrEqual(40);
+  });
+
+  it("circuit breaker aborts remaining chunks on confirmed quota exhaustion and consecutive 429 threshold", async () => {
+    const richPdf = await createRichMultiPageDprPdf();
+    const [richDoc] = await uploadDocumentsToProject(
+      {
+        projectId,
+        documentType: "MAIN_REPORT",
+        files: [
+          { name: "circuit-breaker.pdf", type: "application/pdf", buffer: richPdf },
+        ],
+      },
+      docDeps()
+    );
+    await processDocumentById(richDoc.id, { projectId }, docDeps());
+
+    let quotaCalls = 0;
+    const quotaClient: ExtractionLlmClient = {
+      modelName: "gemini-2.5-flash",
+      async extractChunk() {
+        quotaCalls += 1;
+        throw new GeminiRateLimitError("Daily quota exhausted", {
+          isQuotaExhausted: true,
+          quotaMetric: "generate_requests_per_model_per_day",
+        });
+      },
+    };
+
+    await expect(
+      startDocumentExtraction(
+        richDoc.id,
+        { projectId, categories: ["PROJECT_METADATA"] },
+        { db: conn.db, llmClient: quotaClient, chunkMaxPages: 2 }
+      )
+    ).rejects.toBeInstanceOf(GeminiRateLimitError);
+    expect(quotaCalls).toBe(1);
+
+    let consecutiveCalls = 0;
+    const thresholdClient: ExtractionLlmClient = {
+      modelName: "gemini-2.5-flash",
+      async extractChunk() {
+        consecutiveCalls += 1;
+        throw new GeminiRateLimitError("Transient 429", {
+          isQuotaExhausted: false,
+        });
+      },
+    };
+
+    await expect(
+      startDocumentExtraction(
+        richDoc.id,
+        { projectId, categories: ["PROJECT_METADATA"] },
+        {
+          db: conn.db,
+          llmClient: thresholdClient,
+          chunkMaxPages: 2,
+          consecutive429AbortThreshold: 2,
+        }
+      )
+    ).rejects.toBeInstanceOf(GeminiRateLimitError);
+    expect(consecutiveCalls).toBe(2);
+
+    const logs = await conn.db.select().from(auditLogs);
+    const abortLog = logs.find((l) => l.action === "EXTRACTION_JOB_FAILED");
+    expect(abortLog).toBeDefined();
+    expect(abortLog?.metadataJson).toContain('"abortedEarly":true');
+  });
+
+  it("preserves partial successful extraction results when circuit breaker aborts later chunks", async () => {
+    const richPdf = await createRichMultiPageDprPdf();
+    const [richDoc] = await uploadDocumentsToProject(
+      {
+        projectId,
+        documentType: "MAIN_REPORT",
+        files: [
+          { name: "partial-429-abort.pdf", type: "application/pdf", buffer: richPdf },
+        ],
+      },
+      docDeps()
+    );
+    await processDocumentById(richDoc.id, { projectId }, docDeps());
+
+    let calls = 0;
+    const partialClient: ExtractionLlmClient = {
+      modelName: "gemini-2.5-flash",
+      async extractChunk(params) {
+        calls += 1;
+        if (params.chunk.chunkIndex === 0) {
+          return {
+            modelName: "gemini-2.5-flash",
+            promptVersion: PROMPT_VERSION,
+            schemaVersion: SCHEMA_VERSION,
+            rawText: "{}",
+            parsed: {
+              BOQ_INFORMATION: {
+                items: [
+                  {
+                    extractedValue: {
+                      itemNumber: "1.01",
+                      morthSpecRef: "301.1",
+                      description: "Clearing and Grubbing",
+                      unit: "Ha",
+                      quantity: 125.5,
+                      rate: 45200,
+                      amount: 5672600,
+                    },
+                    sourceDocumentId: richDoc.id,
+                    sourcePageNumber: 2,
+                    evidenceSnippet:
+                      "Item 1.01 MoRTH 301.1 Clearing and Grubbing Unit Ha Qty 125.50 Rate 45200 Amount 5672600",
+                    confidence: 0.95,
+                    extractionStatus: "EXTRACTED",
+                  },
+                ],
+              },
+            },
+          };
+        }
+        throw new GeminiRateLimitError("Rate limited on later chunk", {
+          isQuotaExhausted: false,
+        });
+      },
+    };
+
+    const res = await startDocumentExtraction(
+      richDoc.id,
+      { projectId, categories: ["BOQ_INFORMATION"] },
+      {
+        db: conn.db,
+        llmClient: partialClient,
+        chunkMaxPages: 2,
+        consecutive429AbortThreshold: 1,
+      }
+    );
+
+    expect(calls).toBe(2);
+    expect(res.job.status).toBe("COMPLETED_WITH_ERRORS");
+    expect(res.job.completedChunks).toBe(1);
+    expect(res.job.failedChunks).toBe(2);
+    expect(res.resultsCount).toBeGreaterThan(0);
+
+    const listed = await listProjectExtractions(
+      projectId,
+      { documentId: richDoc.id },
+      { db: conn.db }
+    );
+    expect(listed.results.some((r) => r.jobId === res.job.id)).toBe(true);
+  });
+
+  it("supports chunk selection, request budget hard-stop, empty-result chunk tracking, multi-day resume, and signature mismatch rejection", async () => {
+    const richPdf = await createRichMultiPageDprPdf();
+    const [richDoc] = await uploadDocumentsToProject(
+      {
+        projectId,
+        documentType: "MAIN_REPORT",
+        files: [
+          { name: "resume-multi-day.pdf", type: "application/pdf", buffer: richPdf },
+        ],
+      },
+      docDeps()
+    );
+    await processDocumentById(richDoc.id, { projectId }, docDeps());
+
+    // 1. Chunk selection: process only chunk 0
+    const selectedCalls: number[] = [];
+    const subsetClient: ExtractionLlmClient = {
+      modelName: "gemini-2.5-flash",
+      async extractChunk(params) {
+        selectedCalls.push(params.chunk.chunkIndex);
+        return {
+          modelName: "gemini-2.5-flash",
+          promptVersion: PROMPT_VERSION,
+          schemaVersion: SCHEMA_VERSION,
+          rawText: "{}",
+          parsed: { BOQ_INFORMATION: { items: [] } },
+        };
+      },
+    };
+    const subsetRes = await startDocumentExtraction(
+      richDoc.id,
+      {
+        projectId,
+        categories: ["BOQ_INFORMATION"],
+        chunkRange: { startIndex: 0, endIndex: 0 },
+      },
+      { db: conn.db, llmClient: subsetClient, chunkMaxPages: 2 }
+    );
+    expect(selectedCalls).toEqual([0]);
+    expect(subsetRes.job.status).toBe("COMPLETED_WITH_ERRORS");
+
+    // 2. Budget hard-stop: maxRequestsPerRun=2 on 3-chunk PDF
+    // Chunk 0 returns 1 BOQ item, Chunk 1 returns 0 items (empty), Chunk 2 hits budget
+    const run1Calls: number[] = [];
+    const budgetClient = new GeminiExtractionClient({
+      apiKey: "test-key",
+      maxRetries: 0,
+      baseRetryDelayMs: 0,
+      maxRpm: 0,
+      maxRequests: 2,
+      generateFn: async (prompt) => {
+        if (prompt.includes("BOQ INFORMATION")) {
+          run1Calls.push(0);
+          return JSON.stringify({
+            BOQ_INFORMATION: {
+              items: [
+                {
+                  extractedValue: {
+                    itemNumber: "1.01",
+                    morthSpecRef: "301.1",
+                    description: "Clearing and Grubbing",
+                    unit: "Ha",
+                    quantity: 125.5,
+                    rate: 45200,
+                    amount: 5672600,
+                  },
+                  sourceDocumentId: richDoc.id,
+                  sourcePageNumber: 2,
+                  evidenceSnippet:
+                    "Item 1.01 MoRTH 301.1 Clearing and Grubbing Unit Ha Qty 125.50 Rate 45200 Amount 5672600",
+                  confidence: 0.95,
+                  extractionStatus: "EXTRACTED",
+                },
+              ],
+            },
+          });
+        }
+        run1Calls.push(1);
+        return JSON.stringify({ BOQ_INFORMATION: { items: [] } });
+      },
+    });
+
+    const run1 = await startDocumentExtraction(
+      richDoc.id,
+      {
+        projectId,
+        categories: ["BOQ_INFORMATION"],
+        maxRequestsPerRun: 2,
+      },
+      { db: conn.db, llmClient: budgetClient, chunkMaxPages: 2 }
+    );
+    expect(run1Calls).toHaveLength(2);
+    expect(run1.job.status).toBe("COMPLETED_WITH_ERRORS");
+    expect(run1.job.completedChunks).toBe(2);
+    expect(run1.job.failedChunks).toBe(1);
+    expect(run1.resultsCount).toBe(1);
+
+    // 3. Resume from run1: skips both chunk 0 (non-empty) and chunk 1 (empty), processes only chunk 2
+    const run2Calls: number[] = [];
+    const resumeClient: ExtractionLlmClient = {
+      modelName: "gemini-2.5-flash",
+      async extractChunk(params) {
+        run2Calls.push(params.chunk.chunkIndex);
+        return {
+          modelName: "gemini-2.5-flash",
+          promptVersion: PROMPT_VERSION,
+          schemaVersion: SCHEMA_VERSION,
+          rawText: "{}",
+          parsed: { BOQ_INFORMATION: { items: [] } },
+        };
+      },
+    };
+    const run2 = await startDocumentExtraction(
+      richDoc.id,
+      {
+        projectId,
+        categories: ["BOQ_INFORMATION"],
+        resumeFromJobIds: [run1.job.id],
+      },
+      { db: conn.db, llmClient: resumeClient, chunkMaxPages: 2 }
+    );
+    expect(run2Calls).toEqual([2]);
+    expect(run2.job.status).toBe("COMPLETED");
+
+    // 4. Chunk-signature mismatch rejection (different chunkMaxPages)
+    await expect(
+      startDocumentExtraction(
+        richDoc.id,
+        {
+          projectId,
+          categories: ["BOQ_INFORMATION"],
+          resumeFromJobIds: [run1.job.id],
+        },
+        { db: conn.db, llmClient: resumeClient, chunkMaxPages: 1 }
+      )
+    ).rejects.toBeInstanceOf(ChunkSignatureMismatchError);
+
+    // 5. Rejects zero/negative/invalid maxRequestsPerRun safely
+    for (const invalidBudget of [0, -2, Number.NaN]) {
+      await expect(
+        startDocumentExtraction(
+          richDoc.id,
+          {
+            projectId,
+            categories: ["BOQ_INFORMATION"],
+            maxRequestsPerRun: invalidBudget,
+          },
+          { db: conn.db, llmClient: resumeClient, chunkMaxPages: 2 }
+        )
+      ).rejects.toBeInstanceOf(ExtractionPreconditionError);
+    }
   });
 });

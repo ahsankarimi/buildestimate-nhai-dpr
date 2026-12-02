@@ -7,7 +7,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { GET as getProjectXlsx } from "@/app/api/projects/[projectId]/xlsx/route";
-import { POST as postIngestXlsx } from "@/app/api/projects/[projectId]/xlsx/[manifestFileId]/ingest/route";
+import { POST as postIngestXlsx } from "@/app/api/projects/[projectId]/xlsx/[workbookId]/ingest/route";
 import { GET as getWorkbookDetailRoute } from "@/app/api/projects/[projectId]/xlsx/[workbookId]/route";
 import { GET as getWorksheetRowsRoute } from "@/app/api/projects/[projectId]/xlsx/[workbookId]/worksheets/[worksheetId]/rows/route";
 import { XlsxWorkbookExplorerClient } from "@/components/xlsx/XlsxWorkbookExplorerClient";
@@ -258,7 +258,7 @@ describe("Module 5.1B-4 — XLSX API Routes & UI", () => {
       new NextRequest("http://localhost/api/projects/not-uuid/xlsx/not-uuid/ingest", {
         method: "POST",
       }),
-      { params: Promise.resolve({ projectId: "not-uuid", manifestFileId: "not-uuid" }) }
+      { params: Promise.resolve({ projectId: "not-uuid", workbookId: "not-uuid" }) }
     );
     expect(badUuidRes.status).toBe(400);
 
@@ -267,7 +267,7 @@ describe("Module 5.1B-4 — XLSX API Routes & UI", () => {
         `http://localhost/api/projects/${projectAId}/xlsx/${mdFile.id}/ingest`,
         { method: "POST" }
       ),
-      { params: Promise.resolve({ projectId: projectAId, manifestFileId: mdFile.id }) }
+      { params: Promise.resolve({ projectId: projectAId, workbookId: mdFile.id }) }
     );
     expect(nonXlsxRes.status).toBe(400);
 
@@ -281,7 +281,7 @@ describe("Module 5.1B-4 — XLSX API Routes & UI", () => {
           body: JSON.stringify({ force: false }),
         }
       ),
-      { params: Promise.resolve({ projectId: projectAId, manifestFileId: xlsxFile.id }) }
+      { params: Promise.resolve({ projectId: projectAId, workbookId: xlsxFile.id }) }
     );
     expect(ingestRes.status).toBe(200);
     const ingestJson = await ingestRes.json();
@@ -296,7 +296,7 @@ describe("Module 5.1B-4 — XLSX API Routes & UI", () => {
         `http://localhost/api/projects/${projectAId}/xlsx/${xlsxFile.id}/ingest`,
         { method: "POST" }
       ),
-      { params: Promise.resolve({ projectId: projectAId, manifestFileId: xlsxFile.id }) }
+      { params: Promise.resolve({ projectId: projectAId, workbookId: xlsxFile.id }) }
     );
     expect(repeatRes.status).toBe(200);
     const repeatJson = await repeatRes.json();
@@ -313,7 +313,7 @@ describe("Module 5.1B-4 — XLSX API Routes & UI", () => {
           body: JSON.stringify({ force: true }),
         }
       ),
-      { params: Promise.resolve({ projectId: projectAId, manifestFileId: xlsxFile.id }) }
+      { params: Promise.resolve({ projectId: projectAId, workbookId: xlsxFile.id }) }
     );
     expect(forceRes.status).toBe(200);
     const forceJson = await forceRes.json();

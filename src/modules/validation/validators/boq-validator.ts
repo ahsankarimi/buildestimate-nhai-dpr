@@ -146,6 +146,23 @@ function itemDisplayLabel(item: ExtractedBoqValidationRow): string {
   return `${prefix}: ${snippet}`;
 }
 
+function withXlsxSourceInputs(
+  inputs: Record<string, unknown>,
+  item: ExtractedBoqValidationRow | undefined
+): Record<string, unknown> {
+  if (!item?.xlsxSource) {
+    return inputs;
+  }
+  return {
+    ...inputs,
+    workbookId: item.xlsxSource.workbookId,
+    fileName: item.xlsxSource.fileName,
+    worksheetId: item.xlsxSource.worksheetId,
+    sheetName: item.xlsxSource.sheetName,
+    rowNumber: item.xlsxSource.rowNumber,
+  };
+}
+
 /**
  * Partitions BOQ line items into valid contributors and invalid/incomplete items
  * so neither Section Subtotals nor Grand Totals can silently skip corrupted or
@@ -312,15 +329,18 @@ export function validateBoqItems(
         differenceValue: null,
         calculationFormula: "Quantity >= 0, Rate >= 0, Amount >= 0",
         calculationEvidence: {
-          inputs: {
-            itemNumber: item.itemNumber,
-            rawQuantity: item.rawQuantity,
-            rawRate: item.rawRate,
-            rawAmount: item.rawAmount,
-            normalizedQuantity: qty,
-            normalizedRateInr: rate,
-            normalizedAmountInr: amount,
-          },
+          inputs: withXlsxSourceInputs(
+            {
+              itemNumber: item.itemNumber,
+              rawQuantity: item.rawQuantity,
+              rawRate: item.rawRate,
+              rawAmount: item.rawAmount,
+              normalizedQuantity: qty,
+              normalizedRateInr: rate,
+              normalizedAmountInr: amount,
+            },
+            item
+          ),
         },
         sourceDocumentId: item.documentId,
         sourcePageNumber: item.sourcePageNumber,
@@ -486,17 +506,22 @@ export function validateBoqItems(
         differenceValue: null,
         calculationFormula: "Required fields: Unit, Quantity, Rate, Amount",
         calculationEvidence: {
-          inputs: {
-            unit: item.unit,
-            rawQuantity: item.rawQuantity,
-            rawRate: item.rawRate,
-            rawAmount: item.rawAmount,
-          },
+          inputs: withXlsxSourceInputs(
+            {
+              unit: item.unit,
+              rawQuantity: item.rawQuantity,
+              rawRate: item.rawRate,
+              rawAmount: item.rawAmount,
+            },
+            item
+          ),
         },
         sourceDocumentId: item.documentId,
         sourcePageNumber: item.sourcePageNumber,
         relatedResultIds: resultIds,
-        suggestedAction: `Extract or verify missing ${missingFields.join(", ")} from source page ${item.sourcePageNumber}.`,
+        suggestedAction: item.xlsxSource
+          ? `Verify missing ${missingFields.join(", ")} in ${item.xlsxSource.fileName} (${item.xlsxSource.sheetName} row ${item.xlsxSource.rowNumber}).`
+          : `Extract or verify missing ${missingFields.join(", ")} from source page ${item.sourcePageNumber}.`,
         dedupKey: `boq:missing:${item.id}`,
       });
     }
@@ -528,11 +553,14 @@ export function validateBoqItems(
         differenceValue: `₹${formatInr(diff)}`,
         calculationFormula: `Amount = Quantity × Rate = ${qty} × ${rate}`,
         calculationEvidence: {
-          inputs: {
-            quantity: qty,
-            rateInr: rate,
-            reportedAmountInr: amount,
-          },
+          inputs: withXlsxSourceInputs(
+            {
+              quantity: qty,
+              rateInr: rate,
+              reportedAmountInr: amount,
+            },
+            item
+          ),
           intermediateValues: {
             computedExpectedAmountInr: expectedAmount,
             absoluteDifferenceInr: absDiff,
@@ -569,7 +597,7 @@ export function validateBoqItems(
           differenceValue: null,
           calculationFormula: "Unit token lookup in standard engineering unit taxonomy",
           calculationEvidence: {
-            inputs: { rawUnit: item.unit, description: item.description },
+            inputs: withXlsxSourceInputs({ rawUnit: item.unit, description: item.description }, item),
           },
           sourceDocumentId: item.documentId,
           sourcePageNumber: item.sourcePageNumber,
@@ -605,11 +633,14 @@ export function validateBoqItems(
         differenceValue: `${group.length - 1} duplicate(s)`,
         calculationFormula: "Count(BOQ Item Number) == 1",
         calculationEvidence: {
-          inputs: {
-            itemNumber: itemNo,
-            occurrenceCount: group.length,
-            descriptions: group.map((g) => g.description),
-          },
+          inputs: withXlsxSourceInputs(
+            {
+              itemNumber: itemNo,
+              occurrenceCount: group.length,
+              descriptions: group.map((g) => g.description),
+            },
+            group[0]
+          ),
         },
         sourceDocumentId: group[0]?.documentId ?? null,
         sourcePageNumber: group[0]?.sourcePageNumber ?? null,
@@ -651,11 +682,14 @@ export function validateBoqItems(
         differenceValue: null,
         calculationFormula: "Unique raw unit labels per canonical dimension <= 1",
         calculationEvidence: {
-          inputs: {
-            canonicalUnit: canonical,
-            observedLabels: Array.from(rawForms),
-            affectedItemCount: affected.length,
-          },
+          inputs: withXlsxSourceInputs(
+            {
+              canonicalUnit: canonical,
+              observedLabels: Array.from(rawForms),
+              affectedItemCount: affected.length,
+            },
+            affected[0]
+          ),
         },
         sourceDocumentId: affected[0]?.documentId ?? null,
         sourcePageNumber: affected[0]?.sourcePageNumber ?? null,
@@ -679,10 +713,13 @@ export function validateBoqItems(
         differenceValue: "0",
         calculationFormula: "All BOQ items belong to recognized canonical unit notations",
         calculationEvidence: {
-          inputs: {
-            lineItemCount: regularLineItems.length,
-            recognizedUnitsCount: recognizedCount,
-          },
+          inputs: withXlsxSourceInputs(
+            {
+              lineItemCount: regularLineItems.length,
+              recognizedUnitsCount: recognizedCount,
+            },
+            regularLineItems[0]
+          ),
         },
         sourceDocumentId: regularLineItems[0]?.documentId ?? null,
         sourcePageNumber: regularLineItems[0]?.sourcePageNumber ?? null,
@@ -940,10 +977,13 @@ export function validateBoqItems(
         differenceValue: null,
         calculationFormula: `Σ(${lineItemsWithAmounts.length} line items) = ₹${formatInr(computedGrandTotal)}`,
         calculationEvidence: {
-          inputs: {
-            lineItemCount: lineItemsWithAmounts.length,
-            computedBoqSumInr: computedGrandTotal,
-          },
+          inputs: withXlsxSourceInputs(
+            {
+              lineItemCount: lineItemsWithAmounts.length,
+              computedBoqSumInr: computedGrandTotal,
+            },
+            lineItemsWithAmounts[0]
+          ),
         },
         sourceDocumentId: lineItemsWithAmounts[0]?.documentId ?? null,
         sourcePageNumber: lineItemsWithAmounts[0]?.sourcePageNumber ?? null,

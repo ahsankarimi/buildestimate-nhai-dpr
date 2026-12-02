@@ -770,14 +770,16 @@ export function validateProjectQuantities(
   }
 
   // 4. Generic fallback NEEDS_REVIEW notice when BOQ has Volume/Area items but zero dimension facts exist
+  // (Exclude abstract XLSX BOQ rows, which are not paired with dimensional take-off data.)
   if (
     findings.length === 0 &&
     inputs.boqItems.some((b) => {
+      if (b.xlsxSource) return false;
       const u = (b.unit ?? "").toLowerCase();
       return u === "cum" || u === "sqm" || u === "m3" || u === "m2";
     })
   ) {
-    const sampleItem = inputs.boqItems[0];
+    const sampleItem = inputs.boqItems.find((b) => !b.xlsxSource);
     findings.push({
       ruleCode: "DET-QTY-003",
       title: "BOQ Quantity Take-Off Verification Needs Dimensional Data",

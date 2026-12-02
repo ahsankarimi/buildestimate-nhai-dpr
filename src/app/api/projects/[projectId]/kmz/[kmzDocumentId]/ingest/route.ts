@@ -16,12 +16,12 @@ const ingestBodySchema = z
   .strict();
 
 interface RouteContext {
-  params: Promise<{ projectId: string; manifestFileId: string }>;
+  params: Promise<{ projectId: string; kmzDocumentId: string }>;
 }
 
 export async function POST(request: NextRequest, context: RouteContext) {
   try {
-    const { projectId, manifestFileId } = await context.params;
+    const { projectId, kmzDocumentId: manifestFileId } = await context.params;
     const validProjectId = parseUuidParam(projectId);
     if (!validProjectId) {
       return invalidUuidResponse("projectId");

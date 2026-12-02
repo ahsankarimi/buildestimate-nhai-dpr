@@ -32,6 +32,10 @@ export interface OcrAdapter {
     pdfBuffer: Buffer,
     pageNumber: number
   ): Promise<OcrPageResult>;
+  recognizePdfFilePage?(
+    pdfFilePath: string,
+    pageNumber: number
+  ): Promise<OcrPageResult>;
 }
 
 async function commandExists(
@@ -145,6 +149,103 @@ export class TesseractCliOcrAdapter implements OcrAdapter {
     return this.cachedAvailability;
   }
 
+  private async runTesseractOnPdfFile(
+    inputPdfPath: string,
+    pageNumber: number,
+    workDir: string
+  ): Promise<OcrPageResult> {
+    const outputPrefix = path.join(/*turbopackIgnore: true*/ workDir, "page");
+
+    await execFileAsync(
+      "pdftoppm",
+      [
+        "-png",
+        "-r",
+        "200",
+        "-f",
+        String(pageNumber),
+        "-l",
+        String(pageNumber),
+        "-singlefile",
+        inputPdfPath,
+        outputPrefix,
+      ],
+      { timeout: 30_000 }
+    );
+
+    const files = await readdir(/*turbopackIgnore: true*/ workDir);
+    const renderedPng = files.find((file) => file.endsWith(".png"));
+    if (!renderedPng) {
+      return {
+        status: "OCR_FAILED",
+        language: this.language,
+        text: null,
+        confidence: null,
+        error: `pdftoppm did not emit a PNG image for page ${pageNumber}.`,
+      };
+    }
+
+    const { stdout } = await execFileAsync(
+      "tesseract",
+      [
+        path.join(/*turbopackIgnore: true*/ workDir, renderedPng),
+        "stdout",
+        "-l",
+        this.language,
+        "--psm",
+        "6",
+        "tsv",
+      ],
+      { timeout: 30_000, maxBuffer: 10 * 1024 * 1024 }
+    );
+
+    const parsed = parseTesseractTsv(stdout);
+    return {
+      status: "OCR_COMPLETED",
+      language: this.language,
+      text: parsed.text.length > 0 ? parsed.text : null,
+      confidence: parsed.confidence,
+      error: null,
+    };
+  }
+
+  async recognizePdfFilePage(
+    pdfFilePath: string,
+    pageNumber: number
+  ): Promise<OcrPageResult> {
+    const availability = await this.getAvailability();
+
+    if (!availability.available) {
+      return {
+        status: "OCR_UNAVAILABLE",
+        language: this.language,
+        text: null,
+        confidence: null,
+        error:
+          availability.reason ??
+          "OCR engine unavailable on host; page queued for OCR.",
+      };
+    }
+
+    let workDir: string | null = null;
+    try {
+      workDir = await mkdtemp(path.join(os.tmpdir(), "nhai-dpr-ocr-"));
+      return await this.runTesseractOnPdfFile(pdfFilePath, pageNumber, workDir);
+    } catch (error) {
+      return {
+        status: "OCR_FAILED",
+        language: this.language,
+        text: null,
+        confidence: null,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    } finally {
+      if (workDir) {
+        await rm(workDir, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+  }
+
   async recognizePdfPage(
     pdfBuffer: Buffer,
     pageNumber: number
@@ -167,60 +268,8 @@ export class TesseractCliOcrAdapter implements OcrAdapter {
     try {
       workDir = await mkdtemp(path.join(os.tmpdir(), "nhai-dpr-ocr-"));
       const inputPdf = path.join(workDir, "input.pdf");
-      const outputPrefix = path.join(workDir, "page");
       await writeFile(inputPdf, pdfBuffer);
-
-      await execFileAsync(
-        "pdftoppm",
-        [
-          "-png",
-          "-r",
-          "200",
-          "-f",
-          String(pageNumber),
-          "-l",
-          String(pageNumber),
-          "-singlefile",
-          inputPdf,
-          outputPrefix,
-        ],
-        { timeout: 30_000 }
-      );
-
-      const files = await readdir(/*turbopackIgnore: true*/ workDir);
-      const renderedPng = files.find((file) => file.endsWith(".png"));
-      if (!renderedPng) {
-        return {
-          status: "OCR_FAILED",
-          language: this.language,
-          text: null,
-          confidence: null,
-          error: `pdftoppm did not emit a PNG image for page ${pageNumber}.`,
-        };
-      }
-
-      const { stdout } = await execFileAsync(
-        "tesseract",
-        [
-          path.join(/*turbopackIgnore: true*/ workDir, renderedPng),
-          "stdout",
-          "-l",
-          this.language,
-          "--psm",
-          "6",
-          "tsv",
-        ],
-        { timeout: 30_000, maxBuffer: 10 * 1024 * 1024 }
-      );
-
-      const parsed = parseTesseractTsv(stdout);
-      return {
-        status: "OCR_COMPLETED",
-        language: this.language,
-        text: parsed.text.length > 0 ? parsed.text : null,
-        confidence: parsed.confidence,
-        error: null,
-      };
+      return await this.runTesseractOnPdfFile(inputPdf, pageNumber, workDir);
     } catch (error) {
       return {
         status: "OCR_FAILED",

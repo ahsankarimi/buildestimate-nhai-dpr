@@ -457,11 +457,24 @@ export async function collectXlsxEvidence(
 
             if (row.rowNumber >= 4 && row.rowNumber <= 45) {
               const desc = cellText(byCol.get("B"));
-              const amountCell = byCol.get("D");
-              const amountRs = cellNumericValue(amountCell);
+              const amountRsCell = byCol.get("C");
+              const amountCrCell = byCol.get("D");
+              const amountRsVal = cellNumericValue(amountRsCell);
+              const amountCrVal = cellNumericValue(amountCrCell);
 
-              if (desc && amountRs !== null) {
-                const amountCr = amountRs / 10_000_000;
+              if (desc && (amountCrVal !== null || amountRsVal !== null)) {
+                // Column D in RECAP (HAM) is already in Crores (`Amount (Rs. Cr.)`);
+                // Column C is in Rupees (`Amount (Rs.)`). Never divide Column D by 1e7.
+                const amountCr =
+                  amountCrVal !== null
+                    ? amountCrVal
+                    : (amountRsVal as number) / 10_000_000;
+                const amountRs =
+                  amountRsVal !== null
+                    ? amountRsVal
+                    : amountCr * 10_000_000;
+                const sourceCell = amountCrVal !== null ? amountCrCell : amountRsCell;
+                const sourceColLetter = amountCrVal !== null ? "D" : "C";
                 const candidateKey = `xlsx:recap_ham:row:${row.rowNumber}`;
                 recapHamRows.push({
                   rowNumber: row.rowNumber,
@@ -484,12 +497,12 @@ export async function collectXlsxEvidence(
                       worksheetId: ws.id,
                       sheetName: ws.sheetName,
                       rowNumber: row.rowNumber,
-                      cellAddress: `D${row.rowNumber}`,
+                      cellAddress: `${sourceColLetter}${row.rowNumber}`,
                       note: desc,
                     },
                     domainCategory: "BOQ_QUANTITY",
                     scopeKey: `recap_ham_row_${row.rowNumber}`,
-                    originalValue: `${desc}: ${cellText(amountCell) ?? String(amountRs)}`,
+                    originalValue: `${desc}: ${cellText(sourceCell) ?? String(amountCr)}`,
                     normalizedValue: amountCr.toFixed(8),
                     normalizedUnit: "Cr.",
                     extractionStatus: "EXTRACTED",
@@ -519,6 +532,31 @@ export async function collectXlsxEvidence(
         omittedRows,
         coverageStatus,
       });
+
+      if (coverageStatus === "PARTIAL") {
+        evidence.push(
+          buildXlsxEvidence({
+            candidateKey: `xlsx:${ws.id}:partial_coverage`,
+            sourceRecordId: ws.id,
+            sourceRevision: wb.ingestedAt ?? wb.updatedAt,
+            sourceLocation: {
+              sourceType: "XLSX",
+              table: "xlsx_worksheets",
+              recordId: ws.id,
+              fileName: wb.fileName,
+              worksheetId: ws.id,
+              sheetName: ws.sheetName,
+              note: `Scanned ${scannedRows} of ${ws.rowCount} rows (${omittedRows} omitted)`,
+            },
+            domainCategory: "SOURCE_QUALITY",
+            scopeKey: "xlsx_sheet_partial_coverage",
+            originalValue: `${ws.sheetName}: ${scannedRows}/${ws.rowCount} rows`,
+            normalizedValue: String(scannedRows),
+            normalizedUnit: "rows",
+            extractionStatus: "PARTIAL",
+          })
+        );
+      }
 
       if (isHcrSheet) {
         hcrCoverageStatus = coverageStatus;

@@ -38,4 +38,24 @@ describe("parseEnv", () => {
       parseEnv({ DATABASE_URL: "postgres://localhost:5432/db" })
     ).toThrow(/DATABASE_URL/i);
   });
+
+  it("defaults EXTRACTION_MAX_REQUESTS_PER_RUN to 10, allows valid overrides, and rejects zero/negative/invalid values", () => {
+    const defaultEnv = parseEnv({ DATABASE_URL: "file:./data/demo.db" });
+    expect(defaultEnv.EXTRACTION_MAX_REQUESTS_PER_RUN).toBe(10);
+
+    const overrideEnv = parseEnv({
+      DATABASE_URL: "file:./data/demo.db",
+      EXTRACTION_MAX_REQUESTS_PER_RUN: "12",
+    });
+    expect(overrideEnv.EXTRACTION_MAX_REQUESTS_PER_RUN).toBe(12);
+
+    for (const invalid of ["0", "-1", "", "abc", "501"]) {
+      expect(() =>
+        parseEnv({
+          DATABASE_URL: "file:./data/demo.db",
+          EXTRACTION_MAX_REQUESTS_PER_RUN: invalid,
+        })
+      ).toThrow(/EXTRACTION_MAX_REQUESTS_PER_RUN/i);
+    }
+  });
 });

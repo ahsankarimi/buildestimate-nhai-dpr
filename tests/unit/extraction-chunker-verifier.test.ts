@@ -53,7 +53,9 @@ describe("Module 3 Chunker, Classifier, Evidence Verifier & Gemini Client", () =
     expect(env.EXTRACTION_CHUNK_MAX_PAGES).toBe(2);
     expect(env.EXTRACTION_CHUNK_MAX_CHARS).toBe(10_000);
     expect(env.GEMINI_TIMEOUT_MS).toBe(60_000);
-    expect(env.GEMINI_MAX_RETRIES).toBe(2);
+    expect(env.GEMINI_MAX_RETRIES).toBe(1);
+    expect(env.GEMINI_MAX_RPM).toBe(3);
+    expect(env.EXTRACTION_MAX_REQUESTS_PER_RUN).toBe(10);
     expect(env.EXTRACTION_LOW_CONFIDENCE_THRESHOLD).toBe(0.7);
   });
 

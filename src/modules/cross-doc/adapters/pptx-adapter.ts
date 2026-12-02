@@ -73,13 +73,65 @@ function buildPptxEvidence(params: {
   };
 }
 
+interface StructuredPptxCell {
+  colIndex?: unknown;
+  cellText?: unknown;
+}
+
+interface StructuredPptxRow {
+  rowIndex?: unknown;
+  cells?: unknown;
+}
+
 function parseRowsJson(raw: string): string[][] {
   try {
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.map((row) =>
-      Array.isArray(row) ? row.map((cell) => String(cell ?? "").trim()) : []
+
+    // Support both legacy `string[][]` and persisted `{ rowIndex, cells: [{ colIndex, cellText }] }[]`
+    const hasStructuredRows = parsed.some(
+      (row) => row !== null && typeof row === "object" && !Array.isArray(row)
     );
+    const orderedRows = hasStructuredRows
+      ? [...parsed].sort((a, b) => {
+          const aIdx =
+            a && typeof a === "object" && typeof (a as StructuredPptxRow).rowIndex === "number"
+              ? ((a as StructuredPptxRow).rowIndex as number)
+              : Number.MAX_SAFE_INTEGER;
+          const bIdx =
+            b && typeof b === "object" && typeof (b as StructuredPptxRow).rowIndex === "number"
+              ? ((b as StructuredPptxRow).rowIndex as number)
+              : Number.MAX_SAFE_INTEGER;
+          return aIdx - bIdx;
+        })
+      : parsed;
+
+    return orderedRows.map((row) => {
+      if (Array.isArray(row)) {
+        return row.map((cell) => String(cell ?? "").trim());
+      }
+      if (row && typeof row === "object" && Array.isArray((row as StructuredPptxRow).cells)) {
+        const rawCells = (row as StructuredPptxRow).cells as StructuredPptxCell[];
+        const indexed = rawCells.filter(
+          (c) => c && typeof c === "object"
+        );
+        if (indexed.length === 0) return [];
+
+        const hasColIndices = indexed.every(
+          (c) => typeof c.colIndex === "number" && Number.isInteger(c.colIndex) && (c.colIndex as number) >= 0
+        );
+        if (hasColIndices) {
+          const maxCol = Math.max(...indexed.map((c) => c.colIndex as number));
+          const rowCells = new Array<string>(maxCol + 1).fill("");
+          for (const cell of indexed) {
+            rowCells[cell.colIndex as number] = String(cell.cellText ?? "").trim();
+          }
+          return rowCells;
+        }
+        return indexed.map((cell) => String(cell.cellText ?? "").trim());
+      }
+      return [];
+    });
   } catch {
     return [];
   }

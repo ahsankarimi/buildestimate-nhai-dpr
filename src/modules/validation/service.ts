@@ -45,6 +45,7 @@ import {
   type ValidationToleranceConfig,
 } from "@/modules/validation/types";
 import { validateBoqItems } from "@/modules/validation/validators/boq-validator";
+import { loadXlsxBoqValidationRows } from "@/modules/validation/adapters/xlsx-boq-adapter";
 import {
   parseLengthToMeters,
   validateProjectQuantities,
@@ -316,7 +317,7 @@ export async function createCustomValidationRule(
   return rules.find((r) => r.id === id) ?? null;
 }
 
-async function loadProjectValidationInputs(
+export async function loadProjectValidationInputs(
   db: AppDatabase,
   projectId: string
 ): Promise<ProjectValidationInputs> {
@@ -413,62 +414,69 @@ async function loadProjectValidationInputs(
     // INCOMPATIBLE_UNIT or INVALID → stays null so validator emits NEEDS_REVIEW
   }
 
+  const mappedExtractedBoqItems = boqRows
+    .filter((b) => !isRejected(b.extractionResultId))
+    .map((b) => {
+      const edited = getEditedJson(b.extractionResultId);
+      return {
+        id: b.id,
+        extractionResultId: b.extractionResultId,
+        documentId: b.documentId,
+        sourcePageNumber: b.sourcePageNumber,
+        itemNumber:
+          edited !== null && typeof edited["itemNumber"] === "string"
+            ? edited["itemNumber"]
+            : b.itemNumber,
+        morthSpecRef:
+          edited !== null && typeof edited["morthSpecRef"] === "string"
+            ? edited["morthSpecRef"]
+            : b.morthSpecRef,
+        description:
+          edited !== null && typeof edited["description"] === "string"
+            ? edited["description"]
+            : b.description,
+        unit:
+          edited !== null && typeof edited["unit"] === "string"
+            ? edited["unit"]
+            : b.unit,
+        rawQuantity:
+          edited !== null && typeof edited["rawQuantity"] === "string"
+            ? edited["rawQuantity"]
+            : b.rawQuantity,
+        rawRate:
+          edited !== null && typeof edited["rawRate"] === "string"
+            ? edited["rawRate"]
+            : b.rawRate,
+        rawAmount:
+          edited !== null && typeof edited["rawAmount"] === "string"
+            ? edited["rawAmount"]
+            : b.rawAmount,
+        normalizedQuantity:
+          edited !== null && typeof edited["normalizedQuantity"] === "number"
+            ? edited["normalizedQuantity"]
+            : b.normalizedQuantity,
+        normalizedRateInr:
+          edited !== null && typeof edited["normalizedRateInr"] === "number"
+            ? edited["normalizedRateInr"]
+            : b.normalizedRateInr,
+        normalizedAmountInr:
+          edited !== null && typeof edited["normalizedAmountInr"] === "number"
+            ? edited["normalizedAmountInr"]
+            : b.normalizedAmountInr,
+        extractionStatus: b.extractionStatus,
+      };
+    });
+
+  // Only fall back to read-only XLSX abstract BOQ rows when extracted_boq_items is empty.
+  // Never mix Module 3 extracted BOQ rows with XLSX abstract rows.
+  const effectiveBoqItems =
+    boqRows.length === 0 ? await loadXlsxBoqValidationRows(db, projectId) : mappedExtractedBoqItems;
+
   return {
     projectId,
     projectLengthKm: project.corridorLengthKm ?? null,
     carriagewayWidthM,
-    boqItems: boqRows
-      .filter((b) => !isRejected(b.extractionResultId))
-      .map((b) => {
-        const edited = getEditedJson(b.extractionResultId);
-        return {
-          id: b.id,
-          extractionResultId: b.extractionResultId,
-          documentId: b.documentId,
-          sourcePageNumber: b.sourcePageNumber,
-          itemNumber:
-            edited !== null && typeof edited["itemNumber"] === "string"
-              ? edited["itemNumber"]
-              : b.itemNumber,
-          morthSpecRef:
-            edited !== null && typeof edited["morthSpecRef"] === "string"
-              ? edited["morthSpecRef"]
-              : b.morthSpecRef,
-          description:
-            edited !== null && typeof edited["description"] === "string"
-              ? edited["description"]
-              : b.description,
-          unit:
-            edited !== null && typeof edited["unit"] === "string"
-              ? edited["unit"]
-              : b.unit,
-          rawQuantity:
-            edited !== null && typeof edited["rawQuantity"] === "string"
-              ? edited["rawQuantity"]
-              : b.rawQuantity,
-          rawRate:
-            edited !== null && typeof edited["rawRate"] === "string"
-              ? edited["rawRate"]
-              : b.rawRate,
-          rawAmount:
-            edited !== null && typeof edited["rawAmount"] === "string"
-              ? edited["rawAmount"]
-              : b.rawAmount,
-          normalizedQuantity:
-            edited !== null && typeof edited["normalizedQuantity"] === "number"
-              ? edited["normalizedQuantity"]
-              : b.normalizedQuantity,
-          normalizedRateInr:
-            edited !== null && typeof edited["normalizedRateInr"] === "number"
-              ? edited["normalizedRateInr"]
-              : b.normalizedRateInr,
-          normalizedAmountInr:
-            edited !== null && typeof edited["normalizedAmountInr"] === "number"
-              ? edited["normalizedAmountInr"]
-              : b.normalizedAmountInr,
-          extractionStatus: b.extractionStatus,
-        };
-      }),
+    boqItems: effectiveBoqItems,
     structures: structureRows
       .filter((s) => !isRejected(s.extractionResultId))
       .map((s) => {
@@ -602,6 +610,9 @@ function buildInputSnapshotHash(
       b.normalizedRateInr,
       b.normalizedAmountInr,
       b.unit,
+      b.xlsxSource
+        ? [b.xlsxSource.workbookId, b.xlsxSource.worksheetId, b.xlsxSource.rowNumber]
+        : null,
     ]),
     structures: inputs.structures.map((s) => [
       s.id,
@@ -847,14 +858,19 @@ export async function runProjectValidation(
     const activeCodeSet = new Set(activeRules.map((r) => r.ruleCode));
     const candidates: ValidationFindingCandidate[] = [];
 
+    const nonXlsxInputs: ProjectValidationInputs = {
+      ...inputs,
+      boqItems: inputs.boqItems.filter((b) => !b.xlsxSource),
+    };
+
     // Execute Phase 1: BOQ arithmetic & totals
     const boqCandidates = validateBoqItems(inputs.boqItems, inputs.facts, tolerances).filter(
       (c) => activeCodeSet.has(c.ruleCode)
     );
     candidates.push(...boqCandidates);
 
-    // Execute Phase 2: Quantity geometric checks
-    const qtyCandidates = validateProjectQuantities(inputs, tolerances).filter((c) =>
+    // Execute Phase 2: Quantity geometric checks (exclude abstract XLSX BOQ rows alone)
+    const qtyCandidates = validateProjectQuantities(nonXlsxInputs, tolerances).filter((c) =>
       activeCodeSet.has(c.ruleCode)
     );
     candidates.push(...qtyCandidates);
@@ -890,7 +906,7 @@ export async function runProjectValidation(
         isActive: rule.isActive,
         declarativeExpression: rule.declarativeExpression,
       };
-      candidates.push(...evaluateRuleDefinition(ruleDef, inputs));
+      candidates.push(...evaluateRuleDefinition(ruleDef, nonXlsxInputs));
     }
 
     // Resolve page IDs & valid document IDs cleanly (no orphaned FK errors)

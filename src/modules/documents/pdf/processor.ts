@@ -5,7 +5,8 @@ import type {
   PageExtractionStatus,
   PageTextSource,
 } from "@/db/schema/documents";
-import { createDefaultOcrAdapter, type OcrAdapter } from "../ocr/adapter";
+import { createDefaultOcrAdapter, type OcrAdapter, type OcrPageResult } from "../ocr/adapter";
+import type { StorageRangeReader } from "../storage/types";
 import {
   buildLinesAndText,
   extractSectionHeading,
@@ -47,6 +48,7 @@ export interface ProcessedPdfPage {
     textItemCount: number;
     tableCount: number;
     isScanned: boolean;
+    tableExtractionSkippedReason?: string;
     error?: string;
   };
 }
@@ -59,6 +61,8 @@ export interface ProcessedPdfDocument {
 }
 
 const SCANNED_TEXT_THRESHOLD = 25;
+export const DEFAULT_MAX_TABLE_EXTRACTION_RUNS = 15_000;
+export const DEFAULT_PAGE_BATCH_SIZE = 5;
 
 function getStandardFontDataUrl(): string {
   const fontDir = path.join(
@@ -76,22 +80,74 @@ function asNullableString(value: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+export type PdfInputSource = Buffer | { rangeReader: StorageRangeReader };
+
+const RANGE_INITIAL_CHUNK_BYTES = 65_536;
+const OCR_BUFFER_FALLBACK_MAX_BYTES = 52_428_800;
+
 export async function processPdfDocument(
-  pdfBuffer: Buffer,
+  source: PdfInputSource,
   options?: {
     ocrAdapter?: OcrAdapter;
+    maxTableExtractionRuns?: number;
+    pageBatchSize?: number;
+    onBatch?: (batch: ProcessedPdfPage[]) => Promise<void>;
+    onHeartbeat?: () => Promise<void>;
   }
 ): Promise<ProcessedPdfDocument> {
   const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
   const ocrAdapter = options?.ocrAdapter ?? createDefaultOcrAdapter();
+  const maxTableExtractionRuns =
+    options?.maxTableExtractionRuns ?? DEFAULT_MAX_TABLE_EXTRACTION_RUNS;
+  const pageBatchSize = Math.max(
+    1,
+    options?.pageBatchSize ?? DEFAULT_PAGE_BATCH_SIZE
+  );
 
-  const loadingTask = pdfjs.getDocument({
-    data: new Uint8Array(pdfBuffer),
-    standardFontDataUrl: getStandardFontDataUrl(),
-    useWorkerFetch: false,
-    disableFontFace: true,
-    verbosity: pdfjs.VerbosityLevel.ERRORS,
-  });
+  let loadingTask: ReturnType<typeof pdfjs.getDocument>;
+  if (Buffer.isBuffer(source)) {
+    loadingTask = pdfjs.getDocument({
+      data: new Uint8Array(source),
+      standardFontDataUrl: getStandardFontDataUrl(),
+      useWorkerFetch: false,
+      disableFontFace: true,
+      verbosity: pdfjs.VerbosityLevel.ERRORS,
+    });
+  } else {
+    const { rangeReader } = source;
+    const initialLen = Math.min(RANGE_INITIAL_CHUNK_BYTES, rangeReader.sizeBytes);
+    const initialData = await rangeReader.readRange(0, initialLen);
+
+    class StoragePdfRangeTransport extends pdfjs.PDFDataRangeTransport {
+      requestDataRange(begin: number, end: number): void {
+        const clampedEnd = Math.min(end, rangeReader.sizeBytes);
+        rangeReader
+          .readRange(begin, clampedEnd)
+          .then((chunk) => {
+            this.onDataRange(begin, chunk);
+          })
+          .catch(() => {
+            // pdfjs rejects loading/page promises if range chunk is not delivered.
+          });
+      }
+    }
+
+    const transport = new StoragePdfRangeTransport(
+      rangeReader.sizeBytes,
+      initialData
+    );
+
+    loadingTask = pdfjs.getDocument({
+      length: rangeReader.sizeBytes,
+      range: transport,
+      disableAutoFetch: true,
+      disableStream: true,
+      standardFontDataUrl: getStandardFontDataUrl(),
+      useWorkerFetch: false,
+      disableFontFace: true,
+      verbosity: pdfjs.VerbosityLevel.ERRORS,
+    } as Parameters<typeof pdfjs.getDocument>[0]);
+  }
 
   const pdfDoc = await loadingTask.promise;
 
@@ -116,6 +172,7 @@ export async function processPdfDocument(
     };
 
     const pages: ProcessedPdfPage[] = [];
+    let batch: ProcessedPdfPage[] = [];
     let totalTables = 0;
 
     for (let pageNumber = 1; pageNumber <= pageCount; pageNumber++) {
@@ -163,10 +220,11 @@ export async function processPdfDocument(
         (hasImages || nonWhitespaceCount === 0);
 
       if (!isScanned && nonWhitespaceCount > 0) {
-        const tables = extractTablesFromLines(lines);
+        const skipTableExtraction = runs.length > maxTableExtractionRuns;
+        const tables = skipTableExtraction ? [] : extractTablesFromLines(lines);
         totalTables += tables.length;
 
-        pages.push({
+        const processedPage: ProcessedPdfPage = {
           pageNumber,
           widthPoints,
           heightPoints,
@@ -188,13 +246,49 @@ export async function processPdfDocument(
             textItemCount: runs.length,
             tableCount: tables.length,
             isScanned: false,
+            ...(skipTableExtraction
+              ? { tableExtractionSkippedReason: "HIGH_TEXT_RUN_DENSITY_CAD" }
+              : {}),
           },
-        });
+        };
+        pages.push(processedPage);
+        batch.push(processedPage);
       } else {
-        const ocrResult = await ocrAdapter.recognizePdfPage(
-          pdfBuffer,
-          pageNumber
-        );
+        let ocrResult: OcrPageResult;
+        if (Buffer.isBuffer(source)) {
+          ocrResult = await ocrAdapter.recognizePdfPage(source, pageNumber);
+        } else if (
+          source.rangeReader.filePath &&
+          ocrAdapter.recognizePdfFilePage
+        ) {
+          ocrResult = await ocrAdapter.recognizePdfFilePage(
+            source.rangeReader.filePath,
+            pageNumber
+          );
+        } else if (
+          source.rangeReader.filePath &&
+          source.rangeReader.sizeBytes <= OCR_BUFFER_FALLBACK_MAX_BYTES
+        ) {
+          const bytes = await source.rangeReader.readRange(
+            0,
+            source.rangeReader.sizeBytes
+          );
+          ocrResult = await ocrAdapter.recognizePdfPage(
+            Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+            pageNumber
+          );
+        } else {
+          const availability = await ocrAdapter.getAvailability();
+          ocrResult = {
+            status: "OCR_UNAVAILABLE",
+            language: availability.language,
+            text: null,
+            confidence: null,
+            error:
+              availability.reason ??
+              "Range-based PDF input cannot allocate full-buffer OCR for large files.",
+          };
+        }
         const ocrHasText = Boolean(
           ocrResult.text && ocrResult.text.trim().length > 0
         );
@@ -204,7 +298,7 @@ export async function processPdfDocument(
             ? digitalText
             : null;
 
-        pages.push({
+        const processedPage: ProcessedPdfPage = {
           pageNumber,
           widthPoints,
           heightPoints,
@@ -235,10 +329,26 @@ export async function processPdfDocument(
             isScanned: true,
             ...(ocrResult.error ? { error: ocrResult.error } : {}),
           },
-        });
+        };
+        pages.push(processedPage);
+        batch.push(processedPage);
       }
 
       page.cleanup();
+
+      if (batch.length >= pageBatchSize) {
+        if (options?.onBatch) {
+          await options.onBatch(batch);
+        } else if (options?.onHeartbeat) {
+          await options.onHeartbeat();
+        }
+        batch = [];
+      }
+    }
+
+    if (batch.length > 0 && options?.onBatch) {
+      await options.onBatch(batch);
+      batch = [];
     }
 
     return {

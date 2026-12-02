@@ -7,7 +7,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { GET as getProjectKmz } from "@/app/api/projects/[projectId]/kmz/route";
-import { POST as postIngestKmz } from "@/app/api/projects/[projectId]/kmz/[manifestFileId]/ingest/route";
+import { POST as postIngestKmz } from "@/app/api/projects/[projectId]/kmz/[kmzDocumentId]/ingest/route";
 import { GET as getKmzDocumentRoute } from "@/app/api/projects/[projectId]/kmz/[kmzDocumentId]/route";
 import { GET as getKmzPlacemarkBlocksRoute } from "@/app/api/projects/[projectId]/kmz/[kmzDocumentId]/placemarks/[placemarkId]/blocks/route";
 import { KmzExplorerClient } from "@/components/kmz/KmzExplorerClient";
@@ -331,7 +331,7 @@ describe("KMZ API routes & explorer UI", () => {
         method: "POST",
         body: JSON.stringify({}),
       }),
-      { params: Promise.resolve({ projectId: "bad", manifestFileId: kmzManifestFile.id }) },
+      { params: Promise.resolve({ projectId: "bad", kmzDocumentId: kmzManifestFile.id }) },
     );
     expect(badProjectResp.status).toBe(400);
 
@@ -340,7 +340,7 @@ describe("KMZ API routes & explorer UI", () => {
         method: "POST",
         body: JSON.stringify({}),
       }),
-      { params: Promise.resolve({ projectId: project.id, manifestFileId: "bad" }) },
+      { params: Promise.resolve({ projectId: project.id, kmzDocumentId: "bad" }) },
     );
     expect(badFileResp.status).toBe(400);
 
@@ -357,7 +357,7 @@ describe("KMZ API routes & explorer UI", () => {
       {
         params: Promise.resolve({
           projectId: project.id,
-          manifestFileId: kmzManifestFile.id,
+          kmzDocumentId: kmzManifestFile.id,
         }),
       },
     );
@@ -375,7 +375,7 @@ describe("KMZ API routes & explorer UI", () => {
       {
         params: Promise.resolve({
           projectId: project.id,
-          manifestFileId: kmzManifestFile.id,
+          kmzDocumentId: kmzManifestFile.id,
         }),
       },
     );
@@ -394,7 +394,7 @@ describe("KMZ API routes & explorer UI", () => {
       {
         params: Promise.resolve({
           projectId: other.project.id,
-          manifestFileId: kmzManifestFile.id,
+          kmzDocumentId: kmzManifestFile.id,
         }),
       },
     );
@@ -413,7 +413,7 @@ describe("KMZ API routes & explorer UI", () => {
       {
         params: Promise.resolve({
           projectId: project.id,
-          manifestFileId: kmzManifestFile.id,
+          kmzDocumentId: kmzManifestFile.id,
         }),
       },
     );
@@ -444,7 +444,7 @@ describe("KMZ API routes & explorer UI", () => {
       {
         params: Promise.resolve({
           projectId: project.id,
-          manifestFileId: kmzManifestFile.id,
+          kmzDocumentId: kmzManifestFile.id,
         }),
       },
     );
@@ -486,7 +486,7 @@ describe("KMZ API routes & explorer UI", () => {
       {
         params: Promise.resolve({
           projectId: project.id,
-          manifestFileId: updatedManifestFile.id,
+          kmzDocumentId: updatedManifestFile.id,
         }),
       },
     );
@@ -505,7 +505,7 @@ describe("KMZ API routes & explorer UI", () => {
       {
         params: Promise.resolve({
           projectId: project.id,
-          manifestFileId: updatedManifestFile.id,
+          kmzDocumentId: updatedManifestFile.id,
         }),
       },
     );
@@ -540,7 +540,7 @@ describe("KMZ API routes & explorer UI", () => {
       {
         params: Promise.resolve({
           projectId: project.id,
-          manifestFileId: kmzManifestFile.id,
+          kmzDocumentId: kmzManifestFile.id,
         }),
       },
     );
@@ -665,7 +665,7 @@ describe("KMZ API routes & explorer UI", () => {
       {
         params: Promise.resolve({
           projectId: project.id,
-          manifestFileId: kmzManifestFile.id,
+          kmzDocumentId: kmzManifestFile.id,
         }),
       },
     );
@@ -743,7 +743,7 @@ describe("KMZ API routes & explorer UI", () => {
       {
         params: Promise.resolve({
           projectId: project.id,
-          manifestFileId: kmzManifestFile.id,
+          kmzDocumentId: kmzManifestFile.id,
         }),
       },
     );
@@ -850,7 +850,7 @@ describe("KMZ API routes & explorer UI", () => {
         {
           params: Promise.resolve({
             projectId: project.id,
-            manifestFileId: kmzManifestFile.id,
+            kmzDocumentId: kmzManifestFile.id,
           }),
         },
       );
@@ -871,7 +871,7 @@ describe("KMZ API routes & explorer UI", () => {
       {
         params: Promise.resolve({
           projectId: project.id,
-          manifestFileId: missingManifestId,
+          kmzDocumentId: missingManifestId,
         }),
       },
     );
@@ -886,7 +886,7 @@ describe("KMZ API routes & explorer UI", () => {
       {
         params: Promise.resolve({
           projectId: project.id,
-          manifestFileId: kmzManifestFile.id,
+          kmzDocumentId: kmzManifestFile.id,
         }),
       },
     );
@@ -929,7 +929,7 @@ describe("KMZ API routes & explorer UI", () => {
       {
         params: Promise.resolve({
           projectId: project.id,
-          manifestFileId: updatedFile.id,
+          kmzDocumentId: updatedFile.id,
         }),
       },
     );

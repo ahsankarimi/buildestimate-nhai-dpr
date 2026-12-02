@@ -365,7 +365,8 @@ describe("cross-doc read-only evidence adapters", () => {
         rowNumber: 4,
         cellsJson: JSON.stringify([
           { colLetter: "B", formattedText: "Sub Estimate No. 1 : Road Work - Main Carriageway (Reconstruction)" },
-          { colLetter: "D", cachedValue: 2356525539 },
+          { colLetter: "C", cachedValue: 2356525539 },
+          { colLetter: "D", cachedValue: 235.6525539 },
         ]),
       },
       {
@@ -660,5 +661,239 @@ describe("cross-doc read-only evidence adapters", () => {
     expect(
       kmzRes.identitySignals.every((s) => s.isCorroboratingGeographyOnly)
     ).toBe(true);
+  });
+
+  it("parses structured PPTX object rows, preserves cell ordering/empty cells, handles malformed JSON, and keeps RECAP (HAM) Crores accurate", async () => {
+    await conn.db.insert(datasetManifestFiles).values([
+      {
+        id: "mf-pptx-struct",
+        manifestId,
+        relativePath: "PATSC-Struct.pptx",
+        originalFilename: "PATSC-Struct.pptx",
+        extension: ".pptx",
+        mimeType: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        fileSizeBytes: 100,
+        sha256: "2".repeat(64),
+        sourceCategory: "PPTX",
+        sourceRole: "SOURCE_DOCUMENT",
+        registrationStatus: "VERIFIED",
+        lastVerifiedAt: now,
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: "mf-xlsx-crore",
+        manifestId,
+        relativePath: "Cost-Crore.xlsx",
+        originalFilename: "Cost-Crore.xlsx",
+        extension: ".xlsx",
+        mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        fileSizeBytes: 100,
+        sha256: "3".repeat(64),
+        sourceCategory: "XLSX",
+        sourceRole: "SOURCE_DOCUMENT",
+        registrationStatus: "VERIFIED",
+        lastVerifiedAt: now,
+        createdAt: now,
+        updatedAt: now,
+      },
+    ]);
+
+    await conn.db.insert(pptxPresentations).values({
+      id: "pres-2",
+      projectId,
+      manifestFileId: "mf-pptx-struct",
+      fileName: "PATSC-Struct.pptx",
+      relativePath: "PATSC-Struct.pptx",
+      fileSizeBytes: 100,
+      sha256: "2".repeat(64),
+      extractionStatus: "EXTRACTED",
+      slideCount: 27,
+      ingestedAt: now,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    await conn.db.insert(pptxSlides).values([
+      {
+        id: "sl-2-18",
+        presentationId: "pres-2",
+        projectId,
+        slideNumber: 18,
+        slideOrder: 18,
+        sourcePartPath: "ppt/slides/slide18.xml",
+        createdAt: now,
+      },
+      {
+        id: "sl-2-26",
+        presentationId: "pres-2",
+        projectId,
+        slideNumber: 26,
+        slideOrder: 26,
+        sourcePartPath: "ppt/slides/slide26.xml",
+        createdAt: now,
+      },
+      {
+        id: "sl-2-27",
+        presentationId: "pres-2",
+        projectId,
+        slideNumber: 27,
+        slideOrder: 27,
+        sourcePartPath: "ppt/slides/slide27.xml",
+        createdAt: now,
+      },
+    ]);
+
+    await conn.db.insert(pptxTables).values([
+      {
+        id: "tbl-2-18",
+        slideId: "sl-2-18",
+        presentationId: "pres-2",
+        projectId,
+        tableIndex: 0,
+        sourcePartPath: "ppt/slides/slide18.xml",
+        rowCount: 2,
+        colCount: 3,
+        hasMergedCells: false,
+        extractionStatus: "EXTRACTED",
+        rowsJson: JSON.stringify([
+          {
+            rowIndex: 1,
+            cells: [
+              { colIndex: 2, cellText: "3 x 30m" },
+              { colIndex: 0, cellText: "1" },
+            ],
+          },
+          {
+            rowIndex: 0,
+            cells: [
+              { colIndex: 0, cellText: "Sr. No." },
+              { colIndex: 1, cellText: "Chainage" },
+              { colIndex: 2, cellText: "Span" },
+            ],
+          },
+        ]),
+        createdAt: now,
+      },
+      {
+        id: "tbl-2-26",
+        slideId: "sl-2-26",
+        presentationId: "pres-2",
+        projectId,
+        tableIndex: 0,
+        sourcePartPath: "ppt/slides/slide26.xml",
+        rowCount: 2,
+        colCount: 3,
+        hasMergedCells: false,
+        extractionStatus: "EXTRACTED",
+        rowsJson: JSON.stringify([
+          {
+            rowIndex: 0,
+            cells: [
+              { colIndex: 0, cellText: "Sr. No." },
+              { colIndex: 1, cellText: "Description" },
+              { colIndex: 2, cellText: "Amount (Cr.)" },
+            ],
+          },
+          {
+            rowIndex: 2,
+            cells: [
+              { colIndex: 0, cellText: "" },
+              { colIndex: 1, cellText: "Total Civil Cost:" },
+              { colIndex: 2, cellText: "790.08" },
+            ],
+          },
+        ]),
+        createdAt: now,
+      },
+      {
+        id: "tbl-2-27",
+        slideId: "sl-2-27",
+        presentationId: "pres-2",
+        projectId,
+        tableIndex: 0,
+        sourcePartPath: "ppt/slides/slide27.xml",
+        rowCount: 1,
+        colCount: 1,
+        hasMergedCells: false,
+        extractionStatus: "EXTRACTED",
+        rowsJson: "{not-valid-json",
+        createdAt: now,
+      },
+    ]);
+
+    const pptxRes = await collectPptxEvidence(conn.db, projectId);
+    expect(pptxRes.structureRowCount).toBe(1);
+    expect(pptxRes.boqTableRows).toHaveLength(1);
+    expect(pptxRes.boqTableRows[0].cells).toEqual(["", "Total Civil Cost:", "790.08"]);
+
+    await conn.db.insert(xlsxWorkbooks).values({
+      id: "wb-crore",
+      projectId,
+      manifestFileId: "mf-xlsx-crore",
+      fileName: "Cost-Crore.xlsx",
+      relativePath: "Cost-Crore.xlsx",
+      sha256: "3".repeat(64),
+      fileSizeBytes: 100,
+      zipEntryCount: 10,
+      totalUncompressedBytes: 1000,
+      compressionRatio: 1,
+      sharedStringsCount: 10,
+      worksheetCount: 1,
+      hiddenSheetCount: 0,
+      veryHiddenSheetCount: 0,
+      totalFormulas: 0,
+      totalErrorCells: 0,
+      totalMergedRanges: 0,
+      ingestionStatus: "PARSED",
+      ingestedAt: now,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await conn.db.insert(xlsxWorksheets).values({
+      id: "ws-ham-2",
+      workbookId: "wb-crore",
+      projectId,
+      sheetIndex: 0,
+      sheetName: "RECAP (HAM)",
+      visibilityState: "visible",
+      targetXmlPath: "xl/worksheets/sheet1.xml",
+      rowCount: 25,
+      formulaErrorCount: 0,
+      extractionStatus: "PARSED",
+      createdAt: now,
+    });
+    await conn.db.insert(xlsxSheetRows).values([
+      {
+        id: "r-ham-21",
+        worksheetId: "ws-ham-2",
+        workbookId: "wb-crore",
+        projectId,
+        rowNumber: 21,
+        cellsJson: JSON.stringify([
+          { colLetter: "B", formattedText: "Total Civil Cost:" },
+          { colLetter: "C", cachedValue: 7900795909.508741 },
+          { colLetter: "D", cachedValue: 790.0795909508741 },
+        ]),
+      },
+      {
+        id: "r-ham-22",
+        worksheetId: "ws-ham-2",
+        workbookId: "wb-crore",
+        projectId,
+        rowNumber: 22,
+        cellsJson: JSON.stringify([
+          { colLetter: "B", formattedText: "Rupee Fallback Item" },
+          { colLetter: "C", cachedValue: 150000000 },
+        ]),
+      },
+    ]);
+
+    const xlsxRes = await collectXlsxEvidence(conn.db, projectId);
+    const totalRow = xlsxRes.recapHamRows.find((r) => r.rowNumber === 21);
+    const fallbackRow = xlsxRes.recapHamRows.find((r) => r.rowNumber === 22);
+    expect(totalRow?.amountCr).toBeCloseTo(790.07959095, 6);
+    expect(totalRow?.amountRs).toBeCloseTo(7900795909.51, 2);
+    expect(fallbackRow?.amountCr).toBeCloseTo(15, 6);
   });
 });

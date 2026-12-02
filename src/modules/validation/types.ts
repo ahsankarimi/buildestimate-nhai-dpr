@@ -67,10 +67,18 @@ export interface ValidationFindingCandidate {
   dedupKey: string;
 }
 
+export interface XlsxBoqSourceReference {
+  workbookId: string;
+  fileName: string;
+  worksheetId: string;
+  sheetName: string;
+  rowNumber: number;
+}
+
 export interface ExtractedBoqValidationRow {
   id: string;
   extractionResultId: string | null;
-  documentId: string;
+  documentId: string | null;
   sourcePageNumber: number | null;
   itemNumber: string | null;
   morthSpecRef: string | null;
@@ -83,6 +91,7 @@ export interface ExtractedBoqValidationRow {
   normalizedRateInr: number | null;
   normalizedAmountInr: number | null;
   extractionStatus: string | null;
+  xlsxSource?: XlsxBoqSourceReference | null;
 }
 
 export interface ExtractedStructureValidationRow {

@@ -7,7 +7,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { GET as getProjectPptx } from "@/app/api/projects/[projectId]/pptx/route";
-import { POST as postIngestPptx } from "@/app/api/projects/[projectId]/pptx/[manifestFileId]/ingest/route";
+import { POST as postIngestPptx } from "@/app/api/projects/[projectId]/pptx/[presentationId]/ingest/route";
 import { GET as getPresentationDetailRoute } from "@/app/api/projects/[projectId]/pptx/[presentationId]/route";
 import { PptxExplorerClient } from "@/components/pptx/PptxExplorerClient";
 import { createDatabaseConnection, type DatabaseConnection } from "@/db";
@@ -310,7 +310,7 @@ describe("Module 5.2B-3 — PPTX API Routes & UI", () => {
       {
         params: Promise.resolve({
           projectId: projectAId,
-          manifestFileId: pptxManifestFileId,
+          presentationId: pptxManifestFileId,
         }),
       }
     );
@@ -327,7 +327,7 @@ describe("Module 5.2B-3 — PPTX API Routes & UI", () => {
       {
         params: Promise.resolve({
           projectId: projectAId,
-          manifestFileId: pptxManifestFileId,
+          presentationId: pptxManifestFileId,
         }),
       }
     );
@@ -342,7 +342,7 @@ describe("Module 5.2B-3 — PPTX API Routes & UI", () => {
       {
         params: Promise.resolve({
           projectId: projectAId,
-          manifestFileId: "00000000-0000-4000-8000-000000000099",
+          presentationId: "00000000-0000-4000-8000-000000000099",
         }),
       }
     );
@@ -357,7 +357,7 @@ describe("Module 5.2B-3 — PPTX API Routes & UI", () => {
       {
         params: Promise.resolve({
           projectId: projectBId,
-          manifestFileId: pptxManifestFileId,
+          presentationId: pptxManifestFileId,
         }),
       }
     );
@@ -372,7 +372,7 @@ describe("Module 5.2B-3 — PPTX API Routes & UI", () => {
       {
         params: Promise.resolve({
           projectId: projectAId,
-          manifestFileId: pptxManifestFileId,
+          presentationId: pptxManifestFileId,
         }),
       }
     );
@@ -396,7 +396,7 @@ describe("Module 5.2B-3 — PPTX API Routes & UI", () => {
       {
         params: Promise.resolve({
           projectId: projectAId,
-          manifestFileId: pptxManifestFileId,
+          presentationId: pptxManifestFileId,
         }),
       }
     );
@@ -486,7 +486,7 @@ describe("Module 5.2B-3 — PPTX API Routes & UI", () => {
       {
         params: Promise.resolve({
           projectId: projectAId,
-          manifestFileId: pptxManifestFileId,
+          presentationId: pptxManifestFileId,
         }),
       }
     );
@@ -500,7 +500,7 @@ describe("Module 5.2B-3 — PPTX API Routes & UI", () => {
       {
         params: Promise.resolve({
           projectId: projectAId,
-          manifestFileId: pptxManifestFileId,
+          presentationId: pptxManifestFileId,
         }),
       }
     );
@@ -553,7 +553,7 @@ describe("Module 5.2B-3 — PPTX API Routes & UI", () => {
       {
         params: Promise.resolve({
           projectId: projectAId,
-          manifestFileId: pptxManifestFileId,
+          presentationId: pptxManifestFileId,
         }),
       }
     );

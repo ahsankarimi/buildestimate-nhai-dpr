@@ -331,7 +331,8 @@ function getRecordsForScope(
   inputs: ProjectValidationInputs
 ): TargetRecord[] {
   switch (scope) {
-    case "PROJECT":
+    case "PROJECT": {
+      const nonXlsxBoqCount = inputs.boqItems.filter((b) => !b.xlsxSource).length;
       return [
         {
           id: inputs.projectId,
@@ -342,25 +343,28 @@ function getRecordsForScope(
             projectId: inputs.projectId,
             projectLengthKm: inputs.projectLengthKm,
             carriagewayWidthM: inputs.carriagewayWidthM,
-            boqCount: inputs.boqItems.length,
+            boqCount: nonXlsxBoqCount,
             structureCount: inputs.structures.length,
             scheduleCount: inputs.schedules.length,
             factCount: inputs.facts.length,
           },
         },
       ];
+    }
     case "BOQ_ITEM":
-      return inputs.boqItems.map((item) => ({
-        id: item.extractionResultId ?? item.id,
-        documentId: item.documentId,
-        sourcePageNumber: item.sourcePageNumber,
-        label: item.itemNumber
-          ? `BOQ Item ${item.itemNumber}`
-          : item.description.slice(0, 60),
-        fields: {
-          ...item,
-        },
-      }));
+      return inputs.boqItems
+        .filter((item) => !item.xlsxSource)
+        .map((item) => ({
+          id: item.extractionResultId ?? item.id,
+          documentId: item.documentId,
+          sourcePageNumber: item.sourcePageNumber,
+          label: item.itemNumber
+            ? `BOQ Item ${item.itemNumber}`
+            : item.description.slice(0, 60),
+          fields: {
+            ...item,
+          },
+        }));
     case "STRUCTURE":
       return inputs.structures.map((s) => ({
         id: s.extractionResultId ?? s.id,

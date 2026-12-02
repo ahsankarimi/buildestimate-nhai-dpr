@@ -37,7 +37,12 @@ export function buildLinesAndText(runs: PositionedTextRun[]): {
   const nonEmpty = runs
     .filter((run) => run.str.trim().length > 0)
     .sort((a, b) => {
-      if (Math.abs(a.y - b.y) > Y_LINE_TOLERANCE) {
+      const yBucketA = Math.round(a.y / Y_LINE_TOLERANCE);
+      const yBucketB = Math.round(b.y / Y_LINE_TOLERANCE);
+      if (yBucketA !== yBucketB) {
+        return yBucketB - yBucketA;
+      }
+      if (a.y !== b.y) {
         return b.y - a.y;
       }
       return a.x - b.x;
@@ -59,29 +64,41 @@ export function buildLinesAndText(runs: PositionedTextRun[]): {
 
   const lines: TextLine[] = rawGroups.map((group) => {
     const sorted = [...group].sort((a, b) => a.x - b.x);
-    const cells: TextCell[] = [];
+    const cellBuilders: Array<{
+      xStart: number;
+      xEnd: number;
+      xCenter: number;
+      textParts: string[];
+    }> = [];
 
     for (const run of sorted) {
       const cleaned = run.str.replace(/\s+/g, " ").trim();
       if (!cleaned) continue;
 
       const runWidth = Math.max(run.width, cleaned.length * 3);
-      const prev = cells[cells.length - 1];
+      const prev = cellBuilders[cellBuilders.length - 1];
 
       if (prev && run.x - prev.xEnd <= CELL_GAP_THRESHOLD) {
-        prev.text = `${prev.text} ${cleaned}`.replace(/\s+/g, " ").trim();
+        prev.textParts.push(cleaned);
         prev.xEnd = Math.max(prev.xEnd, run.x + runWidth);
         prev.xCenter = (prev.xStart + prev.xEnd) / 2;
       } else {
         const xEnd = run.x + runWidth;
-        cells.push({
+        cellBuilders.push({
           xStart: run.x,
           xEnd,
           xCenter: (run.x + xEnd) / 2,
-          text: cleaned,
+          textParts: [cleaned],
         });
       }
     }
+
+    const cells: TextCell[] = cellBuilders.map((cell) => ({
+      xStart: cell.xStart,
+      xEnd: cell.xEnd,
+      xCenter: cell.xCenter,
+      text: cell.textParts.join(" "),
+    }));
 
     const avgY =
       sorted.reduce((sum, item) => sum + item.y, 0) / sorted.length;

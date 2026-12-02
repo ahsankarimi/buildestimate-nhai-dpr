@@ -36,9 +36,24 @@ yarn-error.log*
 
 # local sqlite database files
 /data/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
 
 # local uploaded DPR documents
 /storage/
+
+# logs and temp files
+*.log
+/tmp/
+
+# internal phase/module audit logs (kept locally, excluded from GitHub)
+/MODULE_*.md
+/PHASE_*.md
+/GITHUB_*.md
+/VERCEL_*.md
+/FINAL_OFFLINE_MVP_SIGNOFF_AND_READINESS_AUDIT.md
 
 # vercel
 .vercel

@@ -1,26 +1,27 @@
 import type { NextRequest } from "next/server";
 import { z } from "zod";
 import { formatZodErrors, jsonError, jsonOk } from "@/lib/api-response";
-import { ingestManifestXlsxFile } from "@/modules/xlsx/ingestion-service";
+import { ingestManifestPptxFile } from "@/modules/pptx/ingestion-service";
 import {
-  handleXlsxRouteError,
+  handlePptxRouteError,
   invalidUuidResponse,
   parseUuidParam,
-} from "@/modules/xlsx/route-helpers";
+} from "@/modules/pptx/route-helpers";
 
 const ingestBodySchema = z
   .object({
     force: z.boolean().optional(),
+    documentId: z.string().uuid().nullable().optional(),
   })
   .strict();
 
 interface RouteContext {
-  params: Promise<{ projectId: string; manifestFileId: string }>;
+  params: Promise<{ projectId: string; presentationId: string }>;
 }
 
 export async function POST(request: NextRequest, context: RouteContext) {
   try {
-    const { projectId, manifestFileId } = await context.params;
+    const { projectId, presentationId: manifestFileId } = await context.params;
     const validProjectId = parseUuidParam(projectId);
     if (!validProjectId) {
       return invalidUuidResponse("projectId");
@@ -47,44 +48,50 @@ export async function POST(request: NextRequest, context: RouteContext) {
     const parsedBody = ingestBodySchema.safeParse(rawBody);
     if (!parsedBody.success) {
       return jsonError(
-        "Invalid ingestion request body.",
+        "Invalid PPTX ingestion request body.",
         400,
         formatZodErrors(parsedBody.error)
       );
     }
 
-    const result = await ingestManifestXlsxFile(
+    const result = await ingestManifestPptxFile(
       validProjectId,
       validManifestFileId,
-      { force: parsedBody.data.force === true }
+      {
+        force: parsedBody.data.force === true,
+        documentId: parsedBody.data.documentId ?? null,
+      }
     );
 
-    const wb = result.detail.workbook;
+    const p = result.detail.presentation;
     return jsonOk(
       {
-        workbookId: wb.id,
-        projectId: wb.projectId,
-        manifestFileId: wb.manifestFileId,
-        ingestionStatus: wb.ingestionStatus,
+        presentationId: p.id,
+        projectId: p.projectId,
+        manifestFileId: p.manifestFileId,
+        extractionStatus: p.extractionStatus,
         cached: result.cached,
         reprocessed: result.reprocessed,
         summary: {
-          fileName: wb.fileName,
-          fileSizeBytes: wb.fileSizeBytes,
-          sha256: wb.sha256,
-          worksheetCount: wb.worksheetCount,
-          hiddenSheetCount: wb.hiddenSheetCount,
-          veryHiddenSheetCount: wb.veryHiddenSheetCount,
-          totalFormulas: wb.totalFormulas,
-          totalErrorCells: wb.totalErrorCells,
-          totalMergedRanges: wb.totalMergedRanges,
-          ingestedAt: wb.ingestedAt,
+          fileName: p.fileName,
+          fileSizeBytes: p.fileSizeBytes,
+          sha256: p.sha256,
+          slideCount: p.slideCount,
+          hiddenSlideCount: p.hiddenSlideCount,
+          extractedItemCount: p.extractedItemCount,
+          tableCount: p.tableCount,
+          mediaReferenceCount: p.mediaReferenceCount,
+          notesCount: p.notesCount,
+          chartCount: p.chartCount,
+          warningCount: p.warningCount,
+          errorCount: p.errorCount,
+          ingestedAt: p.ingestedAt,
         },
         detail: result.detail,
       },
       200
     );
   } catch (error) {
-    return handleXlsxRouteError(error, "ingest XLSX manifest file");
+    return handlePptxRouteError(error, "ingest PPTX manifest file");
   }
 }

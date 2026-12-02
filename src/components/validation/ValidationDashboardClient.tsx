@@ -2,6 +2,10 @@
 
 import Link from "next/link";
 import { useState } from "react";
+import {
+  extractXlsxSourceInfo,
+  formatXlsxSourceLabel,
+} from "@/modules/review-dashboard/validation-findings-view";
 import type {
   FindingReviewAction,
   FindingSeverity,
@@ -683,7 +687,21 @@ export function ValidationDashboardClient({
                               {finding.sourcePageNumber}
                             </Link>
                           ) : (
-                            <span className="text-slate-400">Project-level check</span>
+                            (() => {
+                              const xlsxSource = extractXlsxSourceInfo(
+                                finding.calculationEvidence
+                              );
+                              return xlsxSource ? (
+                                <Link
+                                  href={`/projects/${projectId}/xlsx`}
+                                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-medium text-slate-800 hover:bg-slate-50"
+                                >
+                                  {formatXlsxSourceLabel(xlsxSource)}
+                                </Link>
+                              ) : (
+                                <span className="text-slate-400">Project-level check</span>
+                              );
+                            })()
                           )}
                           <button
                             type="button"

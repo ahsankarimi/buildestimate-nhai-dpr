@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import type {
   ObservationDto,
   ObservationStatus,
@@ -10,6 +10,15 @@ import type {
   ReviewDashboardOverviewResult,
 } from "@/modules/review-dashboard/types";
 import { OBSERVATION_STATUS_TRANSITIONS } from "@/modules/review-dashboard/types";
+import {
+  DEFAULT_VALIDATION_FINDINGS_FILTER,
+  VALIDATION_FINDINGS_PAGE_SIZE,
+  extractXlsxSourceInfo,
+  filterValidationFindings,
+  formatXlsxSourceLabel,
+  paginateValidationFindings,
+  type ValidationFindingsFilterState,
+} from "@/modules/review-dashboard/validation-findings-view";
 
 export interface ValidationFindingSummaryItem {
   id: string;
@@ -23,6 +32,11 @@ export interface ValidationFindingSummaryItem {
   sourceReference: string | null;
   documentFileName: string | null;
   sourcePageNumber: number | null;
+  expectedValue?: string | null;
+  actualValue?: string | null;
+  differenceValue?: string | null;
+  calculationFormula?: string | null;
+  calculationEvidence?: Record<string, unknown> | null;
 }
 
 export interface ReviewDashboardClientProps {
@@ -31,12 +45,21 @@ export interface ReviewDashboardClientProps {
   initialAuditLogs: PaginatedAuditLogsResult;
   initialValidationFindings: ValidationFindingSummaryItem[];
   initialError?: string | null;
+  initialActiveTab?: ActiveTab;
 }
 
 type ActiveTab = "overview" | "findings" | "observations" | "audit";
 
 export function ReviewDashboardClient(props: ReviewDashboardClientProps) {
-  const [activeTab, setActiveTab] = useState<ActiveTab>("overview");
+  const [activeTab, setActiveTab] = useState<ActiveTab>(
+    props.initialActiveTab ?? "overview"
+  );
+  const [findingFilters, setFindingFilters] =
+    useState<ValidationFindingsFilterState>(DEFAULT_VALIDATION_FINDINGS_FILTER);
+  const [findingsPage, setFindingsPage] = useState<number>(1);
+  const [expandedEvidenceIds, setExpandedEvidenceIds] = useState<
+    Record<string, boolean>
+  >({});
   const [overview, setOverview] = useState<ReviewDashboardOverviewResult>(
     props.initialOverview
   );
@@ -46,6 +69,9 @@ export function ReviewDashboardClient(props: ReviewDashboardClientProps) {
     useState<PaginatedAuditLogsResult>(props.initialAuditLogs);
 
   const [isLoading, setIsLoading] = useState(false);
+  const [exportingFormat, setExportingFormat] = useState<"pdf" | "xlsx" | null>(
+    null
+  );
   const [errorMsg, setErrorMsg] = useState<string | null>(
     props.initialError ?? null
   );
@@ -69,6 +95,82 @@ export function ReviewDashboardClient(props: ReviewDashboardClientProps) {
   >({});
 
   const projectId = overview.project.id;
+
+  const availableRuleCodes = useMemo(
+    () =>
+      Array.from(
+        new Set(props.initialValidationFindings.map((vf) => vf.ruleCode))
+      ).sort(),
+    [props.initialValidationFindings]
+  );
+
+  const filteredValidationFindings = useMemo(
+    () =>
+      filterValidationFindings(props.initialValidationFindings, findingFilters),
+    [props.initialValidationFindings, findingFilters]
+  );
+
+  const paginatedValidationFindings = useMemo(
+    () =>
+      paginateValidationFindings(
+        filteredValidationFindings,
+        findingsPage,
+        VALIDATION_FINDINGS_PAGE_SIZE
+      ),
+    [filteredValidationFindings, findingsPage]
+  );
+
+  const hasActiveFindingFilters =
+    findingFilters.search.trim().length > 0 ||
+    findingFilters.status !== "ALL" ||
+    findingFilters.severity !== "ALL" ||
+    findingFilters.ruleCode !== "ALL";
+
+  function updateFindingFilters(
+    patch: Partial<ValidationFindingsFilterState>
+  ) {
+    setFindingFilters((prev) => ({ ...prev, ...patch }));
+    setFindingsPage(1);
+  }
+
+  function resetFindingFilters() {
+    setFindingFilters(DEFAULT_VALIDATION_FINDINGS_FILTER);
+    setFindingsPage(1);
+  }
+
+  function toggleEvidence(id: string) {
+    setExpandedEvidenceIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  }
+
+  async function handleDownloadReport(format: "pdf" | "xlsx") {
+    setExportingFormat(format);
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      const res = await fetch(`/api/projects/${projectId}/export/${format}`);
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => null);
+        throw new Error(
+          errJson?.error?.message ??
+            `Failed to export ${format.toUpperCase()} report.`
+        );
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `nhai-dpr-report-${overview.project.projectCode}.${format}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setSuccessMsg(`${format.toUpperCase()} report downloaded.`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setExportingFormat(null);
+    }
+  }
 
   async function refreshOverview(offset = 0) {
     const res = await fetch(
@@ -268,41 +370,66 @@ export function ReviewDashboardClient(props: ReviewDashboardClientProps) {
         </div>
       )}
 
-      {/* Navigation Tabs */}
-      <div
-        role="tablist"
-        aria-label="Review Dashboard Sections"
-        className="flex flex-wrap gap-2 border-b border-slate-200 pb-3"
-      >
-        {(
-          [
-            { id: "overview", label: "Overview" },
-            { id: "findings", label: "Findings & Evidence" },
-            {
-              id: "observations",
-              label: `Observations (${overview.observationCounts.total})`,
-            },
-            {
-              id: "audit",
-              label: `Audit Logs (${overview.auditLogCount})`,
-            },
-          ] as const
-        ).map((tab) => (
+      {/* Navigation Tabs & Report Exports */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
+        <div
+          role="tablist"
+          aria-label="Review Dashboard Sections"
+          className="flex flex-wrap gap-2"
+        >
+          {(
+            [
+              { id: "overview", label: "Overview" },
+              { id: "findings", label: "Findings & Evidence" },
+              {
+                id: "observations",
+                label: `Observations (${overview.observationCounts.total})`,
+              },
+              {
+                id: "audit",
+                label: `Audit Logs (${overview.auditLogCount})`,
+              },
+            ] as const
+          ).map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={activeTab === tab.id}
+              onClick={() => setActiveTab(tab.id)}
+              className={`rounded-lg px-4 py-2 text-xs font-semibold ${
+                activeTab === tab.id
+                  ? "bg-slate-900 text-white"
+                  : "border border-slate-300 bg-white text-slate-800 hover:bg-slate-50"
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
           <button
-            key={tab.id}
             type="button"
-            role="tab"
-            aria-selected={activeTab === tab.id}
-            onClick={() => setActiveTab(tab.id)}
-            className={`rounded-lg px-4 py-2 text-xs font-semibold ${
-              activeTab === tab.id
-                ? "bg-slate-900 text-white"
-                : "border border-slate-300 bg-white text-slate-800 hover:bg-slate-50"
-            }`}
+            disabled={exportingFormat !== null}
+            onClick={() => handleDownloadReport("pdf")}
+            className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50"
           >
-            {tab.label}
+            {exportingFormat === "pdf"
+              ? "Generating PDF..."
+              : "Download PDF Report"}
           </button>
-        ))}
+          <button
+            type="button"
+            disabled={exportingFormat !== null}
+            onClick={() => handleDownloadReport("xlsx")}
+            className="rounded-lg border border-slate-300 bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+          >
+            {exportingFormat === "xlsx"
+              ? "Generating Excel..."
+              : "Download Excel Report"}
+          </button>
+        </div>
       </div>
 
       {/* A. Project Review Overview */}
@@ -409,44 +536,247 @@ export function ReviewDashboardClient(props: ReviewDashboardClientProps) {
           </div>
 
           <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
-            <h2 className="text-base font-semibold text-slate-900">
-              Validation Findings ({props.initialValidationFindings.length})
-            </h2>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-base font-semibold text-slate-900">
+                Validation Findings ({filteredValidationFindings.length} of{" "}
+                {props.initialValidationFindings.length})
+              </h2>
+              {paginatedValidationFindings.totalItems > 0 && (
+                <span className="text-xs text-slate-600">
+                  Showing {paginatedValidationFindings.startIndex}–
+                  {paginatedValidationFindings.endIndex} of{" "}
+                  {paginatedValidationFindings.totalItems}
+                </span>
+              )}
+            </div>
+
+            {props.initialValidationFindings.length > 0 && (
+              <div className="mt-3 grid gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3 sm:grid-cols-2 lg:grid-cols-5">
+                <input
+                  type="search"
+                  aria-label="Search validation findings"
+                  placeholder="Search rule, title, workbook, sheet, row..."
+                  value={findingFilters.search}
+                  onChange={(e) =>
+                    updateFindingFilters({ search: e.target.value })
+                  }
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs lg:col-span-2"
+                />
+                <select
+                  aria-label="Filter by status"
+                  value={findingFilters.status}
+                  onChange={(e) =>
+                    updateFindingFilters({ status: e.target.value })
+                  }
+                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                >
+                  <option value="ALL">All Statuses</option>
+                  <option value="FAIL">FAIL</option>
+                  <option value="WARNING">WARNING</option>
+                  <option value="NEEDS_REVIEW">NEEDS_REVIEW</option>
+                  <option value="PASS">PASS</option>
+                  <option value="UNVERIFIED">UNVERIFIED</option>
+                </select>
+                <select
+                  aria-label="Filter by severity"
+                  value={findingFilters.severity}
+                  onChange={(e) =>
+                    updateFindingFilters({ severity: e.target.value })
+                  }
+                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                >
+                  <option value="ALL">All Severities</option>
+                  <option value="CRITICAL">CRITICAL</option>
+                  <option value="HIGH">HIGH</option>
+                  <option value="MEDIUM">MEDIUM</option>
+                  <option value="LOW">LOW</option>
+                  <option value="INFO">INFO</option>
+                </select>
+                <div className="flex gap-2">
+                  <select
+                    aria-label="Filter by rule code"
+                    value={findingFilters.ruleCode}
+                    onChange={(e) =>
+                      updateFindingFilters({ ruleCode: e.target.value })
+                    }
+                    className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                  >
+                    <option value="ALL">All Rules</option>
+                    {availableRuleCodes.map((code) => (
+                      <option key={code} value={code}>
+                        {code}
+                      </option>
+                    ))}
+                  </select>
+                  {hasActiveFindingFilters && (
+                    <button
+                      type="button"
+                      onClick={resetFindingFilters}
+                      className="shrink-0 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
             {props.initialValidationFindings.length === 0 ? (
-              <p className="mt-2 text-xs text-slate-600">
+              <p className="mt-3 text-xs text-slate-600">
                 No validation findings recorded for this project.
               </p>
-            ) : (
-              <div className="mt-3 divide-y divide-slate-200">
-                {props.initialValidationFindings.map((vf) => (
-                  <div key={vf.id} className="py-3 text-xs">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="rounded bg-slate-100 px-2 py-0.5 font-mono font-semibold text-slate-800">
-                        {vf.ruleCode}
-                      </span>
-                      <span className="font-semibold text-slate-900">
-                        {vf.severity}
-                      </span>
-                      <span className="text-slate-600">
-                        {vf.checkCategory} · {vf.validationStatus} · Rule:{" "}
-                        {vf.ruleVerificationStatus ?? "UNVERIFIED"}
-                      </span>
-                    </div>
-                    <p className="mt-1 font-medium text-slate-900">
-                      {vf.title}
-                    </p>
-                    <p className="mt-0.5 text-slate-600">{vf.explanation}</p>
-                    {(vf.sourceReference || vf.documentFileName) && (
-                      <p className="mt-1 text-[11px] text-slate-500">
-                        Source: {vf.sourceReference ?? "N/A"}
-                        {vf.documentFileName
-                          ? ` · ${vf.documentFileName}${vf.sourcePageNumber ? ` (p.${vf.sourcePageNumber})` : ""}`
-                          : ""}
-                      </p>
-                    )}
-                  </div>
-                ))}
+            ) : paginatedValidationFindings.totalItems === 0 ? (
+              <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-4 text-xs text-slate-700">
+                <p>No validation findings match the current filters.</p>
+                {hasActiveFindingFilters && (
+                  <button
+                    type="button"
+                    onClick={resetFindingFilters}
+                    className="mt-2 rounded-lg border border-slate-300 bg-white px-3 py-1 font-semibold text-slate-800 hover:bg-slate-100"
+                  >
+                    Reset Filters
+                  </button>
+                )}
               </div>
+            ) : (
+              <>
+                <div className="mt-3 divide-y divide-slate-200">
+                  {paginatedValidationFindings.items.map((vf) => {
+                    const xlsxSource = extractXlsxSourceInfo(
+                      vf.calculationEvidence
+                    );
+                    const isExpanded = Boolean(expandedEvidenceIds[vf.id]);
+                    const hasExpectedOrActual =
+                      vf.expectedValue !== undefined ||
+                      vf.actualValue !== undefined;
+
+                    return (
+                      <div key={vf.id} className="py-3 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="rounded bg-slate-100 px-2 py-0.5 font-mono font-semibold text-slate-800">
+                              {vf.ruleCode}
+                            </span>
+                            <span className="font-semibold text-slate-900">
+                              {vf.severity}
+                            </span>
+                            <span className="text-slate-600">
+                              {vf.checkCategory} · {vf.validationStatus} · Rule:{" "}
+                              {vf.ruleVerificationStatus ?? "UNVERIFIED"}
+                            </span>
+                          </div>
+                          {vf.calculationEvidence && (
+                            <button
+                              type="button"
+                              onClick={() => toggleEvidence(vf.id)}
+                              className="rounded border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                            >
+                              {isExpanded
+                                ? "Hide Evidence"
+                                : "Calculation Evidence"}
+                            </button>
+                          )}
+                        </div>
+
+                        <p className="mt-1 font-medium text-slate-900">
+                          {vf.title}
+                        </p>
+                        <p className="mt-0.5 text-slate-600">
+                          {vf.explanation}
+                        </p>
+
+                        {xlsxSource ? (
+                          <p className="mt-1 text-[11px] font-medium text-slate-700">
+                            Source Workbook: {formatXlsxSourceLabel(xlsxSource)}
+                          </p>
+                        ) : (
+                          (vf.sourceReference || vf.documentFileName) && (
+                            <p className="mt-1 text-[11px] text-slate-500">
+                              Source: {vf.sourceReference ?? "N/A"}
+                              {vf.documentFileName
+                                ? ` · ${vf.documentFileName}${vf.sourcePageNumber ? ` (p.${vf.sourcePageNumber})` : ""}`
+                                : ""}
+                            </p>
+                          )
+                        )}
+
+                        {hasExpectedOrActual && (
+                          <div className="mt-2 grid gap-2 rounded border border-slate-200 bg-slate-50 p-2 text-[11px] sm:grid-cols-2">
+                            <div>
+                              <span className="font-semibold text-slate-600">
+                                Expected:{" "}
+                              </span>
+                              <span className="font-mono text-slate-900">
+                                {vf.expectedValue ?? "—"}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="font-semibold text-slate-600">
+                                Actual:{" "}
+                              </span>
+                              <span className="font-mono text-slate-900">
+                                {vf.actualValue ?? "—"}
+                              </span>
+                            </div>
+                          </div>
+                        )}
+
+                        {isExpanded && vf.calculationEvidence && (
+                          <div className="mt-2 space-y-1.5 rounded border border-slate-200 bg-slate-900 p-2.5 text-[11px] text-slate-100">
+                            {vf.calculationFormula && (
+                              <p className="font-mono text-slate-300">
+                                Formula: {vf.calculationFormula}
+                              </p>
+                            )}
+                            <pre className="overflow-x-auto font-mono">
+                              {JSON.stringify(vf.calculationEvidence, null, 2)}
+                            </pre>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {paginatedValidationFindings.totalPages > 1 && (
+                  <div className="mt-4 flex items-center justify-between border-t border-slate-200 pt-3 text-xs">
+                    <span className="text-slate-600">
+                      Page {paginatedValidationFindings.page} of{" "}
+                      {paginatedValidationFindings.totalPages}
+                    </span>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        disabled={paginatedValidationFindings.page <= 1}
+                        onClick={() =>
+                          setFindingsPage((p) => Math.max(1, p - 1))
+                        }
+                        className="rounded-lg border border-slate-300 bg-white px-3 py-1 font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                      >
+                        Previous
+                      </button>
+                      <button
+                        type="button"
+                        disabled={
+                          paginatedValidationFindings.page >=
+                          paginatedValidationFindings.totalPages
+                        }
+                        onClick={() =>
+                          setFindingsPage((p) =>
+                            Math.min(
+                              paginatedValidationFindings.totalPages,
+                              p + 1
+                            )
+                          )
+                        }
+                        className="rounded-lg border border-slate-300 bg-white px-3 py-1 font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                      >
+                        Next
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </>
             )}
           </div>
         </section>

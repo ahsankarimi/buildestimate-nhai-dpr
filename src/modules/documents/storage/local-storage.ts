@@ -1,7 +1,19 @@
-import { access, mkdir, readFile, unlink, writeFile } from "node:fs/promises";
+import {
+  access,
+  mkdir,
+  open,
+  readFile,
+  stat,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
 import { getEnv } from "@/lib/env";
-import type { FileStorageAdapter, StoredObjectMetadata } from "./types";
+import type {
+  FileStorageAdapter,
+  StorageRangeReader,
+  StoredObjectMetadata,
+} from "./types";
 
 export class StoragePathError extends Error {
   constructor(message: string) {
@@ -99,6 +111,92 @@ export class LocalFileStorage implements FileStorageAdapter {
     } catch {
       return false;
     }
+  }
+
+  async stat(storageKey: string): Promise<{ sizeBytes: number }> {
+    const targetPath = this.resolveSafePath(storageKey);
+    try {
+      const info = await stat(targetPath);
+      return { sizeBytes: info.size };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        throw new StorageObjectNotFoundError(storageKey);
+      }
+      throw error;
+    }
+  }
+
+  async openRangeReader(storageKey: string): Promise<StorageRangeReader> {
+    const targetPath = this.resolveSafePath(storageKey);
+    try {
+      return await createFileRangeReader(targetPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        throw new StorageObjectNotFoundError(storageKey);
+      }
+      throw error;
+    }
+  }
+}
+
+export async function createFileRangeReader(
+  filePath: string
+): Promise<StorageRangeReader> {
+  const handle = await open(filePath, "r");
+  let closed = false;
+
+  try {
+    const info = await handle.stat();
+    const sizeBytes = info.size;
+
+    return {
+      sizeBytes,
+      filePath,
+      async readRange(begin: number, end: number): Promise<Uint8Array> {
+        if (closed) {
+          throw new Error("Range reader is already closed.");
+        }
+        if (
+          !Number.isInteger(begin) ||
+          !Number.isInteger(end) ||
+          begin < 0 ||
+          end < begin ||
+          end > sizeBytes
+        ) {
+          throw new RangeError(
+            `Invalid byte range [${begin}, ${end}) for file size ${sizeBytes}.`
+          );
+        }
+        const length = end - begin;
+        if (length === 0) {
+          return new Uint8Array(0);
+        }
+        const buffer = Buffer.allocUnsafe(length);
+        let totalRead = 0;
+        while (totalRead < length) {
+          const { bytesRead } = await handle.read(
+            buffer,
+            totalRead,
+            length - totalRead,
+            begin + totalRead
+          );
+          if (bytesRead === 0) {
+            break;
+          }
+          totalRead += bytesRead;
+        }
+        return new Uint8Array(buffer.buffer, buffer.byteOffset, totalRead);
+      },
+      async close(): Promise<void> {
+        if (closed) return;
+        closed = true;
+        await handle.close();
+      },
+    };
+  } catch (error) {
+    closed = true;
+    await handle.close().catch(() => {});
+    throw error;
   }
 }
 

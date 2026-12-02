@@ -28,6 +28,8 @@ import { classifyDocumentForExtraction } from "./classifier";
 import {
   GeminiConfigurationError,
   GeminiExtractionClient,
+  GeminiRateLimitError,
+  GeminiRequestBudgetExceededError,
   type ExtractionLlmClient,
 } from "./gemini-client";
 import { flattenChunkExtraction } from "./mapper";
@@ -81,6 +83,13 @@ export class ExtractionPreconditionError extends Error {
   }
 }
 
+export class ChunkSignatureMismatchError extends ExtractionPreconditionError {
+  constructor(message: string) {
+    super(message);
+    this.name = "ChunkSignatureMismatchError";
+  }
+}
+
 export class ExtractionInProgressError extends Error {
   readonly existingJobId: string;
 
@@ -99,6 +108,7 @@ export interface ExtractionServiceDeps {
   chunkMaxPages?: number;
   chunkMaxChars?: number;
   lowConfidenceThreshold?: number;
+  consecutive429AbortThreshold?: number;
 }
 
 export interface ExtractionJobDto {
@@ -283,12 +293,30 @@ async function getDocumentForExtraction(
   return rows[0];
 }
 
+export interface ExtractionChunkRange {
+  startIndex: number;
+  endIndex: number;
+}
+
+interface ExtractionChunkSignature {
+  totalChunks: number;
+  chunkMaxPages: number;
+  chunkMaxChars: number;
+  contentHash: string;
+  modelName: string;
+  schemaVersion: string;
+}
+
 export async function startDocumentExtraction(
   documentId: string,
   options: {
     projectId?: string;
     categories?: ExtractionCategory[];
     forceReextract?: boolean;
+    chunkRange?: ExtractionChunkRange;
+    chunkIndices?: number[];
+    resumeFromJobIds?: string[];
+    maxRequestsPerRun?: number;
   } = {},
   deps: ExtractionServiceDeps = {}
 ): Promise<{
@@ -299,11 +327,29 @@ export async function startDocumentExtraction(
 }> {
   const db = deps.db ?? getDb();
   const env = getEnv();
-  const llmClient = deps.llmClient ?? new GeminiExtractionClient();
+  const maxRequestsPerRun =
+    options.maxRequestsPerRun ?? env.EXTRACTION_MAX_REQUESTS_PER_RUN;
+  if (
+    !Number.isInteger(maxRequestsPerRun) ||
+    maxRequestsPerRun < 1 ||
+    maxRequestsPerRun > 500
+  ) {
+    throw new ExtractionPreconditionError(
+      `Invalid maxRequestsPerRun budget (${String(maxRequestsPerRun)}). Must be an integer between 1 and 500.`
+    );
+  }
+  const llmClient =
+    deps.llmClient ??
+    new GeminiExtractionClient({
+      maxRequests: maxRequestsPerRun,
+    });
   const chunkMaxPages = deps.chunkMaxPages ?? env.EXTRACTION_CHUNK_MAX_PAGES;
   const chunkMaxChars = deps.chunkMaxChars ?? env.EXTRACTION_CHUNK_MAX_CHARS;
   const lowConfidenceThreshold =
     deps.lowConfidenceThreshold ?? env.EXTRACTION_LOW_CONFIDENCE_THRESHOLD;
+  const consecutive429AbortThreshold =
+    deps.consecutive429AbortThreshold ??
+    env.EXTRACTION_CONSECUTIVE_429_ABORT_THRESHOLD;
 
   const doc = await getDocumentForExtraction(
     documentId,
@@ -354,6 +400,103 @@ export async function startDocumentExtraction(
     .update(`${doc.sha256Checksum}:${categoriesSignature}`)
     .digest("hex");
 
+  const chunkSignature: ExtractionChunkSignature = {
+    totalChunks: chunks.length,
+    chunkMaxPages,
+    chunkMaxChars,
+    contentHash,
+    modelName: llmClient.modelName,
+    schemaVersion: SCHEMA_VERSION,
+  };
+
+  // Validate chunk selection options if provided.
+  let selectedChunkIndicesSet: Set<number> | null = null;
+  if (options.chunkRange) {
+    const { startIndex, endIndex } = options.chunkRange;
+    if (
+      !Number.isInteger(startIndex) ||
+      !Number.isInteger(endIndex) ||
+      startIndex < 0 ||
+      endIndex < startIndex ||
+      endIndex >= chunks.length
+    ) {
+      throw new ExtractionPreconditionError(
+        `Invalid chunkRange [${startIndex}, ${endIndex}] for document with ${chunks.length} chunk(s).`
+      );
+    }
+    selectedChunkIndicesSet = new Set<number>();
+    for (let idx = startIndex; idx <= endIndex; idx++) {
+      selectedChunkIndicesSet.add(idx);
+    }
+  }
+  if (options.chunkIndices && options.chunkIndices.length > 0) {
+    const idxSet = selectedChunkIndicesSet ?? new Set<number>();
+    for (const idx of options.chunkIndices) {
+      if (!Number.isInteger(idx) || idx < 0 || idx >= chunks.length) {
+        throw new ExtractionPreconditionError(
+          `Invalid chunkIndex ${idx} for document with ${chunks.length} chunk(s).`
+        );
+      }
+      idxSet.add(idx);
+    }
+    selectedChunkIndicesSet = idxSet;
+  }
+
+  // Validate and load completed chunk indices from prior jobs when resuming.
+  const priorCompletedSet = new Set<number>();
+  if (options.resumeFromJobIds && options.resumeFromJobIds.length > 0) {
+    const priorLogs = await db
+      .select()
+      .from(auditLogs)
+      .where(
+        and(
+          eq(auditLogs.projectId, doc.projectId),
+          eq(auditLogs.entityType, "extraction_job"),
+          inArray(auditLogs.entityId, options.resumeFromJobIds)
+        )
+      );
+
+    const logByJobId = new Map(priorLogs.map((l) => [l.entityId, l]));
+    for (const priorJobId of options.resumeFromJobIds) {
+      const log = logByJobId.get(priorJobId);
+      if (!log) {
+        throw new ChunkSignatureMismatchError(
+          `Cannot resume from job "${priorJobId}": audit log metadata not found.`
+        );
+      }
+      const meta = parseJsonSafe<Record<string, unknown>>(log.metadataJson);
+      const sig =
+        meta && meta.chunkSignature && typeof meta.chunkSignature === "object"
+          ? (meta.chunkSignature as Record<string, unknown>)
+          : null;
+      if (
+        !meta ||
+        meta.documentId !== doc.id ||
+        !sig ||
+        sig.totalChunks !== chunkSignature.totalChunks ||
+        sig.chunkMaxPages !== chunkSignature.chunkMaxPages ||
+        sig.chunkMaxChars !== chunkSignature.chunkMaxChars ||
+        sig.contentHash !== chunkSignature.contentHash ||
+        sig.modelName !== chunkSignature.modelName ||
+        sig.schemaVersion !== chunkSignature.schemaVersion
+      ) {
+        throw new ChunkSignatureMismatchError(
+          `Cannot resume from job "${priorJobId}": chunk signature mismatch (document content, chunk settings, model, or schema version changed).`
+        );
+      }
+      if (Array.isArray(meta.completedChunkIndices)) {
+        for (const idx of meta.completedChunkIndices) {
+          if (typeof idx === "number" && Number.isInteger(idx)) {
+            priorCompletedSet.add(idx);
+          }
+        }
+      }
+    }
+  }
+
+  const isPartialSelection =
+    selectedChunkIndicesSet !== null || priorCompletedSet.size > 0;
+
   // Prevent concurrent extraction jobs on the same document.
   const runningJobs = await db
     .select()
@@ -371,7 +514,7 @@ export async function startDocumentExtraction(
   }
 
   // Prevent duplicate extraction for identical document content + model + schema + categories.
-  if (!options.forceReextract) {
+  if (!options.forceReextract && !isPartialSelection) {
     const existingCompleted = await db
       .select()
       .from(extractionJobs)
@@ -431,14 +574,46 @@ export async function startDocumentExtraction(
     docPages.map((page) => [page.pageNumber, page])
   );
 
+  const selectedChunks = selectedChunkIndicesSet
+    ? chunks.filter((c) => selectedChunkIndicesSet!.has(c.chunkIndex))
+    : chunks;
+  const skippedByResumeIndices: number[] = [];
+  const pendingChunks = selectedChunks.filter((c) => {
+    if (priorCompletedSet.has(c.chunkIndex)) {
+      skippedByResumeIndices.push(c.chunkIndex);
+      return false;
+    }
+    return true;
+  });
+
   const aggregatedByDedupKey = new Map<string, VerifiedExtractionItem>();
   const chunkErrors: string[] = [];
   const chunkErrorObjects: Error[] = [];
+  const completedChunkIndices: number[] = [];
+  const failedChunkIndices: number[] = [];
   let completedChunks = 0;
   let failedChunks = 0;
+  let serviceRequestsAttempted = 0;
+  let consecutive429s = 0;
+  let abortedEarly = false;
+  let abortReason: string | null = null;
+  let lastQuotaMetric: string | null = null;
 
-  for (const chunk of chunks) {
+  for (let pendingIdx = 0; pendingIdx < pendingChunks.length; pendingIdx++) {
+    const chunk = pendingChunks[pendingIdx];
+    let shouldAbortLoop = false;
+
     try {
+      const usedSoFar =
+        llmClient.getRequestsUsed?.() ?? serviceRequestsAttempted;
+      if (usedSoFar >= maxRequestsPerRun) {
+        throw new GeminiRequestBudgetExceededError(
+          usedSoFar,
+          maxRequestsPerRun
+        );
+      }
+      serviceRequestsAttempted += 1;
+
       const output = await llmClient.extractChunk({
         documentId: doc.id,
         fileName: doc.fileName,
@@ -471,28 +646,75 @@ export async function startDocumentExtraction(
       }
 
       completedChunks += 1;
+      completedChunkIndices.push(chunk.chunkIndex);
+      consecutive429s = 0;
     } catch (error) {
-      failedChunks += 1;
-      const errObj =
-        error instanceof Error ? error : new Error("Unknown chunk failure.");
-      chunkErrorObjects.push(errObj);
-      chunkErrors.push(
-        `Chunk ${chunk.chunkIndex + 1} (pages ${chunk.pageStart}-${chunk.pageEnd}): ${errObj.message}`
-      );
+      if (error instanceof GeminiRequestBudgetExceededError) {
+        abortedEarly = true;
+        abortReason = "REQUEST_BUDGET_REACHED";
+        const remainingChunks = pendingChunks.slice(pendingIdx);
+        for (const rem of remainingChunks) {
+          failedChunkIndices.push(rem.chunkIndex);
+        }
+        failedChunks += remainingChunks.length;
+        chunkErrors.push(
+          `Stopped before chunk ${chunk.chunkIndex + 1} (pages ${chunk.pageStart}-${chunk.pageEnd}): ${error.message}`
+        );
+        chunkErrorObjects.push(error);
+        shouldAbortLoop = true;
+      } else {
+        failedChunks += 1;
+        failedChunkIndices.push(chunk.chunkIndex);
+        const errObj =
+          error instanceof Error ? error : new Error("Unknown chunk failure.");
+        chunkErrorObjects.push(errObj);
+        chunkErrors.push(
+          `Chunk ${chunk.chunkIndex + 1} (pages ${chunk.pageStart}-${chunk.pageEnd}): ${errObj.message}`
+        );
 
-      if (error instanceof GeminiConfigurationError) {
-        await db
-          .update(extractionJobs)
-          .set({
-            status: "FAILED",
-            completedChunks,
-            failedChunks,
-            errorMessage: errObj.message,
-            completedAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString(),
-          })
-          .where(eq(extractionJobs.id, jobId));
-        throw error;
+        if (error instanceof GeminiConfigurationError) {
+          await db
+            .update(extractionJobs)
+            .set({
+              status: "FAILED",
+              completedChunks,
+              failedChunks,
+              errorMessage: errObj.message,
+              completedAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+            })
+            .where(eq(extractionJobs.id, jobId));
+          throw error;
+        }
+
+        if (error instanceof GeminiRateLimitError) {
+          consecutive429s += 1;
+          if (error.quotaMetric) {
+            lastQuotaMetric = error.quotaMetric;
+          }
+          if (
+            error.isQuotaExhausted ||
+            consecutive429s >= consecutive429AbortThreshold
+          ) {
+            abortedEarly = true;
+            abortReason = error.isQuotaExhausted
+              ? "QUOTA_EXHAUSTED"
+              : "CONSECUTIVE_429_THRESHOLD";
+            const remainingChunks = pendingChunks.slice(pendingIdx + 1);
+            if (remainingChunks.length > 0) {
+              for (const rem of remainingChunks) {
+                failedChunkIndices.push(rem.chunkIndex);
+              }
+              failedChunks += remainingChunks.length;
+              chunkErrors.push(
+                `Aborted remaining ${remainingChunks.length} chunk(s) due to ${abortReason}.`
+              );
+            }
+            shouldAbortLoop = true;
+          }
+        } else {
+          consecutive429s = 0;
+        }
       }
     }
 
@@ -504,15 +726,23 @@ export async function startDocumentExtraction(
         updatedAt: new Date().toISOString(),
       })
       .where(eq(extractionJobs.id, jobId));
+
+    if (shouldAbortLoop) {
+      break;
+    }
   }
 
   const completedAt = new Date().toISOString();
   const verifiedItems = Array.from(aggregatedByDedupKey.values());
+  const totalCoveredChunks = new Set([
+    ...priorCompletedSet,
+    ...completedChunkIndices,
+  ]).size;
 
   const finalStatus: ExtractionJobRecord["status"] =
     completedChunks === 0 && failedChunks > 0
       ? "FAILED"
-      : failedChunks > 0
+      : failedChunks > 0 || totalCoveredChunks < chunks.length
         ? "COMPLETED_WITH_ERRORS"
         : "COMPLETED";
 
@@ -733,6 +963,18 @@ export async function startDocumentExtraction(
         completedChunks,
         failedChunks,
         resultsCount: verifiedItems.length,
+        requestsUsed: llmClient.getRequestsUsed?.() ?? serviceRequestsAttempted,
+        completedChunkIndices,
+        failedChunkIndices,
+        skippedByResumeIndices,
+        chunkSignature,
+        ...(abortedEarly
+          ? {
+              abortedEarly: true,
+              abortReason,
+              ...(lastQuotaMetric ? { lastQuotaMetric } : {}),
+            }
+          : {}),
       }),
       createdAt: completedAt,
     });

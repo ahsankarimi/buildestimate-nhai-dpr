@@ -273,8 +273,15 @@ export function evaluateCrossDocRules(
     });
   }
 
+  const xlsxEvidenceKeys = new Set(input.xlsx.evidence.map((e) => e.candidateKey));
   for (const cov of input.xlsx.sheetCoverages) {
     if (cov.coverageStatus === "PARTIAL") {
+      const partialKey = `xlsx:${cov.worksheetId}:partial_coverage`;
+      const partialLinks: CrossDocFindingEvidenceLinkCandidate[] =
+        xlsxEvidenceKeys.has(partialKey)
+          ? [{ candidateKey: partialKey, role: "PRIMARY" }]
+          : [];
+
       findings.push({
         ruleCode: "XDOC-QUAL-001",
         ruleVersion: CROSS_DOC_RULE_SET_VERSION,
@@ -292,7 +299,7 @@ export function evaluateCrossDocRules(
         recommendedAction:
           "Preserve PARTIAL / NEEDS_REVIEW status for engineering checks anchored to this worksheet.",
         dedupKey: `XDOC-QUAL-001:partial:${cov.worksheetId}`,
-        evidenceLinks: [],
+        evidenceLinks: partialLinks,
       });
     }
   }
@@ -388,6 +395,17 @@ export function evaluateCrossDocRules(
         candidateKey: input.pptx.corridorLengthsKm[0].candidateKey,
         role: "PRIMARY",
       });
+    }
+    for (const xlsxEv of input.xlsx.evidence) {
+      if (
+        xlsxEv.scopeKey === "xlsx_hcr_start_station" ||
+        xlsxEv.scopeKey === "xlsx_hcr_observed_end_station"
+      ) {
+        chLinks.push({
+          candidateKey: xlsxEv.candidateKey,
+          role: "COUNTERPART",
+        });
+      }
     }
 
     findings.push({
@@ -530,7 +548,20 @@ export function evaluateCrossDocRules(
   // -------------------------------------------------------------------------
   // 6. XDOC-STR-001: Structure & Asset Evidence Check
   // -------------------------------------------------------------------------
-  if (input.pptx.structureRowCount > 0 || missingPdfs.length > 0) {
+  const parsedPdfNames = input.manifest.parsedPdfFileNames ?? [];
+  const requiredSchedules = [
+    { label: "Schedule B", pattern: /\bschedule[\s_-]*b\b/i },
+    { label: "Schedule C", pattern: /\bschedule[\s_-]*c\b/i },
+    { label: "Schedule D", pattern: /\bschedule[\s_-]*d\b/i },
+  ] as const;
+  const missingSchedules = requiredSchedules
+    .filter((sched) => !parsedPdfNames.some((name) => sched.pattern.test(name)))
+    .map((sched) => sched.label);
+
+  if (
+    missingSchedules.length > 0 &&
+    (input.pptx.structureRowCount > 0 || missingPdfs.length > 0)
+  ) {
     const strLinks = input.pptx.evidence
       .filter((e) => e.domainCategory === "STRUCTURE_ASSET")
       .slice(0, 10)
@@ -544,14 +575,13 @@ export function evaluateCrossDocRules(
       classification: "MISSING_EVIDENCE",
       severity: "MEDIUM",
       verificationStatus: "NEEDS_REVIEW",
-      title: `Structure verification incomplete: ${input.pptx.structureRowCount} PPTX Slide 18 rows without ingested Schedule B/C/D PDFs`,
-      explanation: `PPTX Slide 18 contains ${input.pptx.structureRowCount} structure rows, but Schedule B/C/D PDFs are not ingested in documents. No unverified IRC/MoRTH/NHAI/BIS standard clauses are asserted.`,
-      expectedValue: "Ingested Schedule B/C/D PDFs",
-      actualValue: `${input.pptx.structureRowCount} PPTX Slide 18 rows, 0 parsed structure PDFs`,
+      title: `Structure verification incomplete: ${input.pptx.structureRowCount} PPTX Slide 18 rows without parsed ${missingSchedules.join(", ")}`,
+      explanation: `PPTX Slide 18 contains ${input.pptx.structureRowCount} structure rows, and required schedule PDF(s) (${missingSchedules.join(", ")}) are not PARSED in documents. No unverified IRC/MoRTH/NHAI/BIS standard clauses are asserted.`,
+      expectedValue: "Parsed Schedule B, Schedule C, Schedule D PDFs",
+      actualValue: `${input.pptx.structureRowCount} PPTX Slide 18 rows; missing: ${missingSchedules.join(", ")}`,
       differenceValue: null,
       toleranceApplied: null,
-      recommendedAction:
-        "Ingest Schedule B/C/D PDFs to enable full structure cross-checking.",
+      recommendedAction: `Ingest and parse missing schedule PDF(s) (${missingSchedules.join(", ")}) to enable full structure cross-checking.`,
       dedupKey: "XDOC-STR-001:missing_schedules",
       evidenceLinks: strLinks,
     });

@@ -1,8 +1,13 @@
-import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, gt, sql, type SQL } from "drizzle-orm";
+import { createHash, randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { lstat, open, realpath, stat } from "node:fs/promises";
+import path from "node:path";
+import { and, asc, desc, eq, gt, ne, sql, type SQL } from "drizzle-orm";
 import { getDb, type AppDatabase } from "@/db";
 import {
   auditLogs,
+  datasetManifestFiles,
+  datasetManifests,
   documents,
   pages,
   projects,
@@ -11,17 +16,26 @@ import {
   type PageRecord,
 } from "@/db/schema";
 import { getEnv } from "@/lib/env";
+import { resolveApprovedDatasetRoot } from "@/modules/datasets/scanner";
 import { createDefaultOcrAdapter, type OcrAdapter } from "./ocr/adapter";
 import {
+  DEFAULT_PAGE_BATCH_SIZE,
   processPdfDocument,
   type PdfDocumentMetadata,
+  type PdfInputSource,
+  type ProcessedPdfPage,
 } from "./pdf/processor";
 import type { ExtractedTable } from "./pdf/table-extractor";
 import type { ListDocumentPagesQuery } from "./schemas";
-import { createStorageAdapter } from "./storage/local-storage";
-import type { FileStorageAdapter } from "./storage/types";
 import {
+  createFileRangeReader,
+  createStorageAdapter,
+} from "./storage/local-storage";
+import type { FileStorageAdapter, StorageRangeReader } from "./storage/types";
+import {
+  deriveDocumentTitle,
   DocumentValidationError,
+  sanitizeFilename,
   validatePdfUpload,
   type ValidatedPdfUpload,
 } from "./validation";
@@ -59,12 +73,29 @@ export class DocumentProcessingError extends Error {
   }
 }
 
+export class DocumentProcessingConflictError extends Error {
+  constructor(documentId: string) {
+    super(`DPR document "${documentId}" is currently being processed.`);
+    this.name = "DocumentProcessingConflictError";
+  }
+}
+
+export const DEFAULT_STALE_PROCESSING_MS = 5 * 60 * 1000;
+export const DEFAULT_HEARTBEAT_INTERVAL_MS = 30 * 1000;
+
+const activeProcessingRuns = new Map<string, string>();
+
 export interface DocumentServiceDeps {
   db?: AppDatabase;
   storage?: FileStorageAdapter;
   ocrAdapter?: OcrAdapter;
   maxUploadSizeBytes?: number;
+  pdfProcessor?: typeof processPdfDocument;
+  workspaceRoot?: string;
+  approvedDataDir?: string;
 }
+
+const MANIFEST_FILE_STORAGE_PREFIX = "manifest-file:";
 
 export interface PublicDocumentDto {
   id: string;
@@ -236,6 +267,245 @@ async function getPageSummaryForDocument(
     ocrRequiredPages: Number(row?.ocrRequiredPages ?? 0),
     ocrCompletedPages: Number(row?.ocrCompletedPages ?? 0),
   };
+}
+
+async function resolveManifestPdfFilePath(
+  manifestFileId: string,
+  projectId: string,
+  db: AppDatabase,
+  deps: Pick<DocumentServiceDeps, "workspaceRoot" | "approvedDataDir">
+): Promise<{
+  filePath: string;
+  manifestFile: typeof datasetManifestFiles.$inferSelect;
+}> {
+  const rows = await db
+    .select({
+      file: datasetManifestFiles,
+      manifest: datasetManifests,
+    })
+    .from(datasetManifestFiles)
+    .innerJoin(
+      datasetManifests,
+      eq(datasetManifestFiles.manifestId, datasetManifests.id)
+    )
+    .where(
+      and(
+        eq(datasetManifestFiles.id, manifestFileId),
+        eq(datasetManifests.projectId, projectId)
+      )
+    )
+    .limit(1);
+
+  if (rows.length === 0) {
+    throw new DocumentNotFoundError(manifestFileId);
+  }
+
+  const { file, manifest } = rows[0];
+  if (file.extension.toLowerCase() !== ".pdf") {
+    throw new DocumentValidationError(
+      `Manifest file "${file.originalFilename}" is not a PDF document.`,
+      415,
+      "UNSUPPORTED_MEDIA_TYPE"
+    );
+  }
+
+  const rootCheck = await resolveApprovedDatasetRoot(manifest.datasetRoot, {
+    workspaceRoot: deps.workspaceRoot,
+    approvedDataDir: deps.approvedDataDir,
+  });
+
+  const candidatePath = path.resolve(
+    rootCheck.resolvedDatasetRoot,
+    file.relativePath
+  );
+  const rel = path.relative(rootCheck.resolvedDatasetRoot, candidatePath);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new DocumentValidationError(
+      "Manifest file path escapes approved dataset directory.",
+      400,
+      "UNSAFE_PATH"
+    );
+  }
+
+  const targetStat = await lstat(candidatePath);
+  if (targetStat.isSymbolicLink() || !targetStat.isFile()) {
+    throw new DocumentValidationError(
+      "Manifest file must be a regular file (symlinks rejected).",
+      400,
+      "UNSAFE_FILE"
+    );
+  }
+
+  const targetReal = await realpath(candidatePath);
+  const realRel = path.relative(rootCheck.resolvedDatasetRoot, targetReal);
+  if (!realRel || realRel.startsWith("..") || path.isAbsolute(realRel)) {
+    throw new DocumentValidationError(
+      "Manifest file realpath escapes approved dataset directory.",
+      400,
+      "UNSAFE_PATH"
+    );
+  }
+
+  return { filePath: targetReal, manifestFile: file };
+}
+
+async function streamVerifyLocalPdfFile(
+  filePath: string,
+  safeFileName: string
+): Promise<{ fileSizeBytes: number; sha256Checksum: string }> {
+  const fileInfo = await stat(filePath);
+  if (fileInfo.size === 0) {
+    throw new DocumentValidationError(
+      `File "${safeFileName}" is empty (0 bytes).`,
+      400,
+      "EMPTY_FILE"
+    );
+  }
+
+  const handle = await open(filePath, "r");
+  try {
+    const headLen = Math.min(1024, fileInfo.size);
+    const headBuf = Buffer.allocUnsafe(headLen);
+    const { bytesRead: headRead } = await handle.read(headBuf, 0, headLen, 0);
+    const trimmedHeader = headBuf
+      .subarray(0, headRead)
+      .toString("latin1")
+      .replace(/^\uFEFF/, "")
+      .trimStart();
+
+    if (!trimmedHeader.startsWith("%PDF-")) {
+      throw new DocumentValidationError(
+        `File "${safeFileName}" does not have a valid PDF signature (%PDF-).`,
+        415,
+        "INVALID_PDF_SIGNATURE"
+      );
+    }
+
+    const tailLen = Math.min(2048, fileInfo.size);
+    const tailOffset = Math.max(0, fileInfo.size - tailLen);
+    const tailBuf = Buffer.allocUnsafe(tailLen);
+    const { bytesRead: tailRead } = await handle.read(
+      tailBuf,
+      0,
+      tailLen,
+      tailOffset
+    );
+    if (!tailBuf.subarray(0, tailRead).toString("latin1").includes("%%EOF")) {
+      throw new DocumentValidationError(
+        `File "${safeFileName}" appears corrupted or truncated (missing %%EOF trailer).`,
+        400,
+        "CORRUPTED_PDF"
+      );
+    }
+  } finally {
+    await handle.close();
+  }
+
+  const sha256Checksum = await new Promise<string>((resolve, reject) => {
+    const hash = createHash("sha256");
+    const stream = createReadStream(filePath);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("error", reject);
+    stream.on("end", () => resolve(hash.digest("hex")));
+  });
+
+  return { fileSizeBytes: fileInfo.size, sha256Checksum };
+}
+
+export async function registerManifestPdfDocument(
+  params: {
+    projectId: string;
+    manifestFileId: string;
+    documentType: DocumentType;
+    title?: string;
+  },
+  deps: DocumentServiceDeps = {}
+): Promise<PublicDocumentDto> {
+  const db = deps.db ?? getDb();
+  await assertProjectExists(params.projectId, db);
+
+  const { filePath, manifestFile } = await resolveManifestPdfFilePath(
+    params.manifestFileId,
+    params.projectId,
+    db,
+    deps
+  );
+
+  const safeFileName = sanitizeFilename(manifestFile.originalFilename);
+  const { fileSizeBytes, sha256Checksum } = await streamVerifyLocalPdfFile(
+    filePath,
+    safeFileName
+  );
+
+  if (sha256Checksum !== manifestFile.sha256.toLowerCase()) {
+    throw new DocumentValidationError(
+      `Manifest checksum mismatch for "${safeFileName}". Rescan dataset manifest before registering.`,
+      409,
+      "MANIFEST_CHECKSUM_MISMATCH"
+    );
+  }
+
+  const existingDocs = await db
+    .select({ id: documents.id })
+    .from(documents)
+    .where(
+      and(
+        eq(documents.projectId, params.projectId),
+        eq(documents.sha256Checksum, sha256Checksum)
+      )
+    )
+    .limit(1);
+
+  if (existingDocs.length > 0) {
+    throw new DuplicateDocumentError(safeFileName);
+  }
+
+  const now = new Date().toISOString();
+  const id = randomUUID();
+  const storageKey = `${MANIFEST_FILE_STORAGE_PREFIX}${manifestFile.id}`;
+  const title = deriveDocumentTitle(safeFileName, params.title);
+
+  const [created] = await db.transaction(async (tx) => {
+    const [doc] = await tx
+      .insert(documents)
+      .values({
+        id,
+        projectId: params.projectId,
+        title,
+        documentType: params.documentType,
+        fileName: safeFileName,
+        storageKey,
+        mimeType: "application/pdf",
+        fileSizeBytes,
+        sha256Checksum,
+        ingestionStatus: "PENDING",
+        createdAt: now,
+        updatedAt: now,
+      })
+      .returning();
+
+    await tx.insert(auditLogs).values({
+      id: randomUUID(),
+      projectId: params.projectId,
+      entityType: "document",
+      entityId: doc.id,
+      action: "DOCUMENT_UPLOADED",
+      actor: "system",
+      metadataJson: JSON.stringify({
+        fileName: doc.fileName,
+        documentType: doc.documentType,
+        fileSizeBytes: doc.fileSizeBytes,
+        sha256Checksum: doc.sha256Checksum,
+        sourceMode: "manifest-range",
+        manifestFileId: manifestFile.id,
+      }),
+      createdAt: now,
+    });
+
+    return [doc];
+  });
+
+  return toPublicDocument(created);
 }
 
 export async function uploadDocumentsToProject(
@@ -476,83 +746,364 @@ export async function getDocumentPages(
   };
 }
 
+function isProcessingHeartbeatFresh(
+  record: Pick<DocumentRecord, "updatedAt" | "processingStartedAt" | "createdAt">,
+  nowMs: number,
+  staleThresholdMs: number
+): boolean {
+  const rawTimestamp =
+    record.updatedAt ?? record.processingStartedAt ?? record.createdAt;
+  const parsedMs = Date.parse(rawTimestamp);
+  return Number.isFinite(parsedMs) && nowMs - parsedMs < staleThresholdMs;
+}
+
+async function upsertProcessedPageBatch(
+  tx: Parameters<Parameters<AppDatabase["transaction"]>[0]>[0],
+  documentId: string,
+  batch: ProcessedPdfPage[],
+  timestamp: string
+): Promise<void> {
+  for (const page of batch) {
+    const pageId = randomUUID();
+    await tx
+      .insert(pages)
+      .values({
+        id: pageId,
+        documentId,
+        pageNumber: page.pageNumber,
+        sectionHeading: page.sectionHeading,
+        rawText: page.rawText,
+        widthPoints: page.widthPoints,
+        heightPoints: page.heightPoints,
+        rotation: page.rotation,
+        charCount: page.charCount,
+        textSource: page.textSource,
+        ocrRequired: page.ocrRequired,
+        ocrStatus: page.ocrStatus,
+        ocrLanguage: page.ocrLanguage,
+        ocrText: page.ocrText,
+        ocrConfidence: page.ocrConfidence,
+        ocrError: page.ocrError,
+        tablesJson: JSON.stringify(page.tables),
+        extractionMetaJson: JSON.stringify(page.extractionMeta),
+        extractionStatus: page.extractionStatus,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      })
+      .onConflictDoUpdate({
+        target: [pages.documentId, pages.pageNumber],
+        set: {
+          sectionHeading: page.sectionHeading,
+          rawText: page.rawText,
+          widthPoints: page.widthPoints,
+          heightPoints: page.heightPoints,
+          rotation: page.rotation,
+          charCount: page.charCount,
+          textSource: page.textSource,
+          ocrRequired: page.ocrRequired,
+          ocrStatus: page.ocrStatus,
+          ocrLanguage: page.ocrLanguage,
+          ocrText: page.ocrText,
+          ocrConfidence: page.ocrConfidence,
+          ocrError: page.ocrError,
+          tablesJson: JSON.stringify(page.tables),
+          extractionMetaJson: JSON.stringify(page.extractionMeta),
+          extractionStatus: page.extractionStatus,
+          updatedAt: timestamp,
+        },
+      });
+  }
+}
+
+export async function recoverStaleProcessingDocuments(
+  options: {
+    projectId?: string;
+    staleThresholdMs?: number;
+    now?: () => Date;
+  } = {},
+  deps: Pick<DocumentServiceDeps, "db"> = {}
+): Promise<{ recoveredDocumentIds: string[] }> {
+  const db = deps.db ?? getDb();
+  const nowFn = options.now ?? (() => new Date());
+  const nowMs = nowFn().getTime();
+  const failedAt = new Date(nowMs).toISOString();
+  const staleThresholdMs =
+    options.staleThresholdMs ?? DEFAULT_STALE_PROCESSING_MS;
+
+  const condition = options.projectId
+    ? and(
+        eq(documents.ingestionStatus, "PROCESSING"),
+        eq(documents.projectId, options.projectId)
+      )
+    : eq(documents.ingestionStatus, "PROCESSING");
+
+  const candidates = await db.select().from(documents).where(condition);
+  const recoveredDocumentIds: string[] = [];
+
+  for (const candidate of candidates) {
+    if (activeProcessingRuns.has(candidate.id)) {
+      continue;
+    }
+    if (isProcessingHeartbeatFresh(candidate, nowMs, staleThresholdMs)) {
+      continue;
+    }
+
+    const reason =
+      "Recovered stale PROCESSING state after missing heartbeat beyond threshold.";
+    const updated = await db.transaction(async (tx) => {
+      const rows = await tx
+        .update(documents)
+        .set({
+          ingestionStatus: "FAILED",
+          processingCompletedAt: failedAt,
+          processingError: reason,
+          updatedAt: failedAt,
+        })
+        .where(
+          and(
+            eq(documents.id, candidate.id),
+            eq(documents.ingestionStatus, "PROCESSING"),
+            eq(documents.updatedAt, candidate.updatedAt)
+          )
+        )
+        .returning({ id: documents.id });
+
+      if (rows.length > 0) {
+        await tx.insert(auditLogs).values({
+          id: randomUUID(),
+          projectId: candidate.projectId,
+          entityType: "document",
+          entityId: candidate.id,
+          action: "DOCUMENT_STALE_PROCESSING_RECOVERED",
+          actor: "system",
+          metadataJson: JSON.stringify({
+            previousUpdatedAt: candidate.updatedAt,
+            reason,
+          }),
+          createdAt: failedAt,
+        });
+      }
+
+      return rows;
+    });
+
+    if (updated.length > 0) {
+      recoveredDocumentIds.push(candidate.id);
+    }
+  }
+
+  return { recoveredDocumentIds };
+}
+
 export async function processDocumentById(
   documentId: string,
-  options: { projectId?: string } = {},
+  options: {
+    projectId?: string;
+    staleThresholdMs?: number;
+    heartbeatIntervalMs?: number;
+    pageBatchSize?: number;
+    maxTableExtractionRuns?: number;
+    now?: () => Date;
+  } = {},
   deps: DocumentServiceDeps = {}
 ): Promise<PublicDocumentDto> {
   const db = deps.db ?? getDb();
   const storage = deps.storage ?? createStorageAdapter();
   const ocrAdapter = deps.ocrAdapter ?? createDefaultOcrAdapter();
+  const pdfProcessor = deps.pdfProcessor ?? processPdfDocument;
+  const nowFn = options.now ?? (() => new Date());
+  const staleThresholdMs =
+    options.staleThresholdMs ?? DEFAULT_STALE_PROCESSING_MS;
+  const heartbeatIntervalMs =
+    options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
+  const pageBatchSize = options.pageBatchSize ?? DEFAULT_PAGE_BATCH_SIZE;
 
   const doc = await getDocumentOrThrow(documentId, db, options.projectId);
-  const startedAt = new Date().toISOString();
+  if (activeProcessingRuns.has(doc.id)) {
+    throw new DocumentProcessingConflictError(doc.id);
+  }
 
-  await db
-    .update(documents)
-    .set({
-      ingestionStatus: "PROCESSING",
-      processingStartedAt: startedAt,
-      processingError: null,
-      updatedAt: startedAt,
-    })
-    .where(eq(documents.id, doc.id));
+  const nowMs = nowFn().getTime();
+  const startedAt = new Date(nowMs).toISOString();
+  let recoveredStale = false;
+
+  if (doc.ingestionStatus === "PROCESSING") {
+    if (isProcessingHeartbeatFresh(doc, nowMs, staleThresholdMs)) {
+      throw new DocumentProcessingConflictError(doc.id);
+    }
+
+    const claimed = await db
+      .update(documents)
+      .set({
+        ingestionStatus: "PROCESSING",
+        processingStartedAt: startedAt,
+        processingError: null,
+        updatedAt: startedAt,
+      })
+      .where(
+        and(
+          eq(documents.id, doc.id),
+          eq(documents.ingestionStatus, "PROCESSING"),
+          eq(documents.updatedAt, doc.updatedAt)
+        )
+      )
+      .returning({ id: documents.id });
+
+    if (claimed.length === 0) {
+      throw new DocumentProcessingConflictError(doc.id);
+    }
+    recoveredStale = true;
+  } else {
+    const claimed = await db
+      .update(documents)
+      .set({
+        ingestionStatus: "PROCESSING",
+        processingStartedAt: startedAt,
+        processingError: null,
+        updatedAt: startedAt,
+      })
+      .where(
+        and(
+          eq(documents.id, doc.id),
+          ne(documents.ingestionStatus, "PROCESSING")
+        )
+      )
+      .returning({ id: documents.id });
+
+    if (claimed.length === 0) {
+      throw new DocumentProcessingConflictError(doc.id);
+    }
+  }
+
+  const runToken = randomUUID();
+  activeProcessingRuns.set(doc.id, runToken);
+
+  if (recoveredStale) {
+    await db.insert(auditLogs).values({
+      id: randomUUID(),
+      projectId: doc.projectId,
+      entityType: "document",
+      entityId: doc.id,
+      action: "DOCUMENT_STALE_PROCESSING_RECOVERED",
+      actor: "system",
+      metadataJson: JSON.stringify({
+        previousUpdatedAt: doc.updatedAt,
+      }),
+      createdAt: startedAt,
+    });
+  }
+
+  let heartbeatQueue = Promise.resolve();
+  const writeHeartbeat = () => {
+    if (activeProcessingRuns.get(doc.id) !== runToken) {
+      return Promise.resolve();
+    }
+    heartbeatQueue = heartbeatQueue
+      .then(async () => {
+        if (activeProcessingRuns.get(doc.id) !== runToken) {
+          return;
+        }
+        const beatAt = nowFn().toISOString();
+        const beatRows = await db
+          .update(documents)
+          .set({ updatedAt: beatAt })
+          .where(
+            and(
+              eq(documents.id, doc.id),
+              eq(documents.ingestionStatus, "PROCESSING"),
+              eq(documents.processingStartedAt, startedAt)
+            )
+          )
+          .returning({ id: documents.id });
+        if (beatRows.length === 0 && activeProcessingRuns.get(doc.id) === runToken) {
+          activeProcessingRuns.delete(doc.id);
+        }
+      })
+      .catch(() => {});
+    return heartbeatQueue;
+  };
+
+  const heartbeatTimer =
+    heartbeatIntervalMs > 0
+      ? setInterval(() => {
+          void writeHeartbeat();
+        }, heartbeatIntervalMs)
+      : null;
+  heartbeatTimer?.unref?.();
+
+  let persistedViaBatches = false;
+  let rangeReader: StorageRangeReader | null = null;
 
   try {
-    const pdfBuffer = await storage.read(doc.storageKey);
-    const processed = await processPdfDocument(pdfBuffer, { ocrAdapter });
-    const completedAt = new Date().toISOString();
+    let inputSource: PdfInputSource;
+    if (doc.storageKey.startsWith(MANIFEST_FILE_STORAGE_PREFIX)) {
+      const manifestFileId = doc.storageKey.slice(
+        MANIFEST_FILE_STORAGE_PREFIX.length
+      );
+      const { filePath } = await resolveManifestPdfFilePath(
+        manifestFileId,
+        doc.projectId,
+        db,
+        deps
+      );
+      rangeReader = await createFileRangeReader(filePath);
+      inputSource = { rangeReader };
+    } else if (storage.openRangeReader) {
+      rangeReader = await storage.openRangeReader(doc.storageKey);
+      inputSource = { rangeReader };
+    } else {
+      inputSource = await storage.read(doc.storageKey);
+    }
+
+    const processed = await pdfProcessor(inputSource, {
+      ocrAdapter,
+      pageBatchSize,
+      maxTableExtractionRuns: options.maxTableExtractionRuns,
+      onHeartbeat: writeHeartbeat,
+      onBatch: async (batch) => {
+        if (batch.length === 0) return;
+        const batchAt = nowFn().toISOString();
+        await db.transaction(async (tx) => {
+          const leaseRows = await tx
+            .update(documents)
+            .set({ updatedAt: batchAt })
+            .where(
+              and(
+                eq(documents.id, doc.id),
+                eq(documents.ingestionStatus, "PROCESSING"),
+                eq(documents.processingStartedAt, startedAt)
+              )
+            )
+            .returning({ id: documents.id });
+          if (leaseRows.length === 0) {
+            throw new DocumentProcessingConflictError(doc.id);
+          }
+          await upsertProcessedPageBatch(tx, doc.id, batch, batchAt);
+        });
+        persistedViaBatches = true;
+      },
+    });
+    const completedAt = nowFn().toISOString();
 
     const updatedDoc = await db.transaction(async (tx) => {
-      for (const page of processed.pages) {
-        const pageId = randomUUID();
-        await tx
-          .insert(pages)
-          .values({
-            id: pageId,
-            documentId: doc.id,
-            pageNumber: page.pageNumber,
-            sectionHeading: page.sectionHeading,
-            rawText: page.rawText,
-            widthPoints: page.widthPoints,
-            heightPoints: page.heightPoints,
-            rotation: page.rotation,
-            charCount: page.charCount,
-            textSource: page.textSource,
-            ocrRequired: page.ocrRequired,
-            ocrStatus: page.ocrStatus,
-            ocrLanguage: page.ocrLanguage,
-            ocrText: page.ocrText,
-            ocrConfidence: page.ocrConfidence,
-            ocrError: page.ocrError,
-            tablesJson: JSON.stringify(page.tables),
-            extractionMetaJson: JSON.stringify(page.extractionMeta),
-            extractionStatus: page.extractionStatus,
-            createdAt: completedAt,
-            updatedAt: completedAt,
-          })
-          .onConflictDoUpdate({
-            target: [pages.documentId, pages.pageNumber],
-            set: {
-              sectionHeading: page.sectionHeading,
-              rawText: page.rawText,
-              widthPoints: page.widthPoints,
-              heightPoints: page.heightPoints,
-              rotation: page.rotation,
-              charCount: page.charCount,
-              textSource: page.textSource,
-              ocrRequired: page.ocrRequired,
-              ocrStatus: page.ocrStatus,
-              ocrLanguage: page.ocrLanguage,
-              ocrText: page.ocrText,
-              ocrConfidence: page.ocrConfidence,
-              ocrError: page.ocrError,
-              tablesJson: JSON.stringify(page.tables),
-              extractionMetaJson: JSON.stringify(page.extractionMeta),
-              extractionStatus: page.extractionStatus,
-              updatedAt: completedAt,
-            },
-          });
+      const leaseCheck = await tx
+        .select({ id: documents.id })
+        .from(documents)
+        .where(
+          and(
+            eq(documents.id, doc.id),
+            eq(documents.ingestionStatus, "PROCESSING"),
+            eq(documents.processingStartedAt, startedAt)
+          )
+        )
+        .limit(1);
+
+      if (leaseCheck.length === 0) {
+        throw new DocumentProcessingConflictError(doc.id);
+      }
+
+      if (!persistedViaBatches && processed.pages.length > 0) {
+        await upsertProcessedPageBatch(tx, doc.id, processed.pages, completedAt);
       }
 
       // Clean up any stale page numbers if a document was replaced/shortened.
@@ -565,7 +1116,19 @@ export async function processDocumentById(
           )
         );
 
-      const [nextDoc] = await tx
+      const [persistedCountRow] = await tx
+        .select({ count: sql<number>`count(*)` })
+        .from(pages)
+        .where(eq(pages.documentId, doc.id));
+      const persistedPageCount = Number(persistedCountRow?.count ?? 0);
+
+      if (persistedPageCount !== processed.pageCount) {
+        throw new Error(
+          `Incomplete page persistence for document "${doc.id}": expected ${processed.pageCount} pages, found ${persistedPageCount}.`
+        );
+      }
+
+      const claimedFinal = await tx
         .update(documents)
         .set({
           pageCount: processed.pageCount,
@@ -576,8 +1139,19 @@ export async function processDocumentById(
           pdfMetadataJson: JSON.stringify(processed.metadata),
           updatedAt: completedAt,
         })
-        .where(eq(documents.id, doc.id))
+        .where(
+          and(
+            eq(documents.id, doc.id),
+            eq(documents.ingestionStatus, "PROCESSING"),
+            eq(documents.processingStartedAt, startedAt)
+          )
+        )
         .returning();
+
+      if (claimedFinal.length === 0) {
+        throw new DocumentProcessingConflictError(doc.id);
+      }
+      const nextDoc = claimedFinal[0];
 
       await tx.insert(auditLogs).values({
         id: randomUUID(),
@@ -600,12 +1174,16 @@ export async function processDocumentById(
     const summary = await getPageSummaryForDocument(doc.id, db);
     return toPublicDocument(updatedDoc, summary);
   } catch (error) {
-    const failedAt = new Date().toISOString();
+    if (error instanceof DocumentProcessingConflictError) {
+      throw error;
+    }
+
+    const failedAt = nowFn().toISOString();
     const message =
       error instanceof Error ? error.message : "PDF processing failed.";
 
-    await db.transaction(async (tx) => {
-      await tx
+    const failedClaimed = await db.transaction(async (tx) => {
+      const updatedRows = await tx
         .update(documents)
         .set({
           ingestionStatus: "FAILED",
@@ -613,21 +1191,47 @@ export async function processDocumentById(
           processingError: message,
           updatedAt: failedAt,
         })
-        .where(eq(documents.id, doc.id));
+        .where(
+          and(
+            eq(documents.id, doc.id),
+            eq(documents.ingestionStatus, "PROCESSING"),
+            eq(documents.processingStartedAt, startedAt)
+          )
+        )
+        .returning({ id: documents.id });
 
-      await tx.insert(auditLogs).values({
-        id: randomUUID(),
-        projectId: doc.projectId,
-        entityType: "document",
-        entityId: doc.id,
-        action: "DOCUMENT_PROCESSING_FAILED",
-        actor: "system",
-        metadataJson: JSON.stringify({ error: message }),
-        createdAt: failedAt,
-      });
+      if (updatedRows.length > 0) {
+        await tx.insert(auditLogs).values({
+          id: randomUUID(),
+          projectId: doc.projectId,
+          entityType: "document",
+          entityId: doc.id,
+          action: "DOCUMENT_PROCESSING_FAILED",
+          actor: "system",
+          metadataJson: JSON.stringify({ error: message }),
+          createdAt: failedAt,
+        });
+      }
+
+      return updatedRows.length > 0;
     });
 
+    if (!failedClaimed) {
+      throw new DocumentProcessingConflictError(doc.id);
+    }
+
     throw new DocumentProcessingError(message);
+  } finally {
+    if (rangeReader) {
+      await rangeReader.close().catch(() => {});
+    }
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+    }
+    await heartbeatQueue.catch(() => {});
+    if (activeProcessingRuns.get(doc.id) === runToken) {
+      activeProcessingRuns.delete(doc.id);
+    }
   }
 }
 
@@ -642,6 +1246,13 @@ export async function getDocumentFileBuffer(
   const db = deps.db ?? getDb();
   const storage = deps.storage ?? createStorageAdapter();
   const doc = await getDocumentOrThrow(documentId, db, options.projectId);
+  if (doc.storageKey.startsWith(MANIFEST_FILE_STORAGE_PREFIX)) {
+    throw new DocumentValidationError(
+      "Direct full-buffer download is disabled for manifest-referenced large PDFs.",
+      413,
+      "RANGE_ONLY_DOCUMENT"
+    );
+  }
   const buffer = await storage.read(doc.storageKey);
 
   return {
@@ -678,7 +1289,9 @@ export async function deleteDocumentById(
     });
   });
 
-  await storage.delete(doc.storageKey);
+  if (!doc.storageKey.startsWith(MANIFEST_FILE_STORAGE_PREFIX)) {
+    await storage.delete(doc.storageKey);
+  }
 
   return {
     deletedId: doc.id,

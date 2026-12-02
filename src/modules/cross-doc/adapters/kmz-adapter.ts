@@ -1,13 +1,22 @@
 import { createHash } from "node:crypto";
 import { and, asc, eq, or, sql } from "drizzle-orm";
 import type { AppDatabase } from "@/db";
-import { kmzCoordinateBlocks, kmzDocuments } from "@/db/schema/kmz";
+import { kmzCoordinateBlocks, kmzDocuments, kmzPlacemarks } from "@/db/schema/kmz";
 import { extractHighwayCodes } from "../identity-guard";
 import type {
   CrossDocEvidenceCandidate,
   CrossDocIdentitySignal,
   CrossDocSourceLocation,
 } from "../types";
+
+export interface KmzStructurePlacemarkEvidence {
+  candidateKey: string;
+  kmzDocumentId: string;
+  fileName: string;
+  placemarkId: string;
+  name: string;
+  chainageMeters: number | null;
+}
 
 export interface KmzAdapterResult {
   evidence: CrossDocEvidenceCandidate[];
@@ -20,6 +29,12 @@ export interface KmzAdapterResult {
     minLat: number | null;
     maxLat: number | null;
   };
+  kmzChainageRange?: {
+    minChainageMeters: number | null;
+    maxChainageMeters: number | null;
+    placemarkCount: number;
+  };
+  structurePlacemarks?: KmzStructurePlacemarkEvidence[];
 }
 
 function hashProvenance(payload: unknown): string {
@@ -79,8 +94,75 @@ export async function collectKmzEvidence(
   let globalMinLat: number | null = null;
   let globalMaxLat: number | null = null;
 
+  let minChainageMeters: number | null = null;
+  let maxChainageMeters: number | null = null;
+  let placemarkCount = 0;
+  const structurePlacemarks: KmzStructurePlacemarkEvidence[] = [];
+
   for (const doc of docs) {
     const revision = doc.ingestedAt ?? doc.updatedAt;
+    const plRows = await db
+      .select({
+        id: kmzPlacemarks.id,
+        name: kmzPlacemarks.name,
+        description: kmzPlacemarks.description,
+      })
+      .from(kmzPlacemarks)
+      .where(eq(kmzPlacemarks.kmzDocumentId, doc.id))
+      .orderBy(asc(kmzPlacemarks.id))
+      .limit(2000);
+
+    for (const pl of plRows) {
+      placemarkCount += 1;
+      const plName = (pl.name ?? "").trim();
+      const chMatch = plName.match(/(\d+)\s*\+\s*(\d+(?:\.\d+)?)/);
+      const chMeters = chMatch
+        ? Number(chMatch[1]) * 1000 + Number(chMatch[2])
+        : null;
+      if (chMeters !== null && Number.isFinite(chMeters)) {
+        minChainageMeters =
+          minChainageMeters === null ? chMeters : Math.min(minChainageMeters, chMeters);
+        maxChainageMeters =
+          maxChainageMeters === null ? chMeters : Math.max(maxChainageMeters, chMeters);
+      }
+      if (
+        /\b(bridge|culvert|vup|lvup|pup|rob|rub|viaduct|flyover|river|bypass|junction|mjb)\b/i.test(
+          plName
+        )
+      ) {
+        const candidateKey = `kmz:${doc.id}:pl:${pl.id}`;
+        structurePlacemarks.push({
+          candidateKey,
+          kmzDocumentId: doc.id,
+          fileName: doc.fileName,
+          placemarkId: pl.id,
+          name: plName,
+          chainageMeters: chMeters,
+        });
+        evidence.push(
+          buildKmzEvidence({
+            candidateKey,
+            sourceRecordId: pl.id,
+            sourceRevision: revision,
+            sourceLocation: {
+              sourceType: "KMZ",
+              table: "kmz_placemarks",
+              recordId: pl.id,
+              kmzDocumentId: doc.id,
+              fileName: doc.fileName,
+              placemarkName: plName,
+              note: "Corroborating spatial placemark",
+            },
+            domainCategory: "STRUCTURE_ASSET",
+            scopeKey: "CORROBORATING_GEOGRAPHY",
+            originalValue: plName,
+            normalizedValue: chMeters !== null ? String(chMeters) : null,
+            normalizedUnit: chMeters !== null ? "m" : null,
+            extractionStatus: "CORROBORATING_ONLY",
+          })
+        );
+      }
+    }
     totalZeroOriginTuples += doc.zeroOriginTupleCount;
 
     if (doc.documentsMetadataJson) {
@@ -235,5 +317,11 @@ export async function collectKmzEvidence(
       minLat: globalMinLat,
       maxLat: globalMaxLat,
     },
+    kmzChainageRange: {
+      minChainageMeters,
+      maxChainageMeters,
+      placemarkCount,
+    },
+    structurePlacemarks,
   };
 }

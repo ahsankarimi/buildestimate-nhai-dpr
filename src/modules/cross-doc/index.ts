@@ -4,6 +4,7 @@ export * from "./adapters/manifest-adapter";
 export * from "./adapters/xlsx-adapter";
 export * from "./adapters/pptx-adapter";
 export * from "./adapters/kmz-adapter";
+export * from "./adapters/pdf-adapter";
 export * from "./rules";
 export * from "./service";
 export * from "./route-helpers";

@@ -141,6 +141,16 @@ export interface ExtractedFactValidationRow {
   extractionStatus: string | null;
 }
 
+export interface ProjectStandardsContext {
+  projectName: string | null;
+  highwayNumber: string | null;
+  projectType: string | null;
+  roadCategory: "4-LANE" | "2-LANE" | "UNKNOWN";
+  terrain: "PLAIN_ROLLING" | "MOUNTAINOUS_STEEP" | "UNKNOWN";
+  governedStandard: string | null;
+  scheduleDDeviations: string[];
+}
+
 export interface ProjectValidationInputs {
   projectId: string;
   projectLengthKm: number | null;
@@ -149,6 +159,7 @@ export interface ProjectValidationInputs {
   structures: ExtractedStructureValidationRow[];
   schedules: ExtractedScheduleValidationRow[];
   facts: ExtractedFactValidationRow[];
+  standardsContext?: ProjectStandardsContext;
 }
 
 export interface ValidationSummaryCounts {

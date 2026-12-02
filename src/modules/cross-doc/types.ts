@@ -45,6 +45,13 @@ export const CROSS_DOC_RULE_CODES = [
   "XDOC-CH-001",
   "XDOC-BOQ-001",
   "XDOC-STR-001",
+  "XDOC-PDF-001",
+  "XDOC-PDF-002",
+  "XDOC-PDF-003",
+  "XDOC-PDF-004",
+  "XDOC-SCH-001",
+  "XDOC-STR-002",
+  "XDOC-PARAM-001",
 ] as const;
 
 export type CrossDocRuleCode = (typeof CROSS_DOC_RULE_CODES)[number];
@@ -59,6 +66,9 @@ export interface CrossDocSourceLocation {
   sourceType: CrossDocSourceKind;
   table: string;
   recordId: string;
+  documentId?: string;
+  pageNumber?: number;
+  evidenceSnippet?: string;
   fileName?: string;
   relativePath?: string;
   manifestFileId?: string;

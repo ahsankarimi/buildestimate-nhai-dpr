@@ -22,6 +22,46 @@ export interface PptxBoqRowEvidence {
   candidateKey: string;
 }
 
+export interface PptxStructureRowEvidence {
+  candidateKey: string;
+  fileName: string;
+  slideNumber: number;
+  tableIndex: number;
+  rowIndex: number;
+  chainageRaw: string | null;
+  chainageMeters: number | null;
+  spanArrangement: string | null;
+  numberOfSpans: number | null;
+  totalLengthM: number | null;
+  structureType: string | null;
+  rawSummary: string;
+}
+
+export interface PptxFeatureCountEvidence {
+  candidateKey: string;
+  fileName: string;
+  slideNumber: number;
+  tableIndex: number;
+  rowIndex: number;
+  category: string;
+  count: number | null;
+  lengthKm: number | null;
+  rawValue: string;
+}
+
+export interface PptxTechnicalParamEvidence {
+  candidateKey: string;
+  fileName: string;
+  slideNumber: number;
+  tableIndex: number;
+  rowIndex: number;
+  paramKey: string;
+  qualifier: "EXISTING" | "PROPOSED" | "UNKNOWN";
+  numericValue: number | null;
+  unit: string | null;
+  rawValue: string;
+}
+
 export interface PptxAdapterResult {
   evidence: CrossDocEvidenceCandidate[];
   identitySignals: CrossDocIdentitySignal[];
@@ -41,6 +81,9 @@ export interface PptxAdapterResult {
   };
   boqTableRows: PptxBoqRowEvidence[];
   structureRowCount: number;
+  structureRows?: PptxStructureRowEvidence[];
+  featureCounts?: PptxFeatureCountEvidence[];
+  technicalParams?: PptxTechnicalParamEvidence[];
 }
 
 function hashProvenance(payload: unknown): string {
@@ -169,6 +212,9 @@ export async function collectPptxEvidence(
   const identitySignals: CrossDocIdentitySignal[] = [];
   const corridorLengthsKm: PptxAdapterResult["corridorLengthsKm"] = [];
   const boqTableRows: PptxBoqRowEvidence[] = [];
+  const structureRows: PptxStructureRowEvidence[] = [];
+  const featureCounts: PptxFeatureCountEvidence[] = [];
+  const technicalParams: PptxTechnicalParamEvidence[] = [];
   let slideChainageRange: PptxAdapterResult["slideChainageRange"] = {
     rawText: null,
     startMeters: null,
@@ -352,9 +398,39 @@ export async function collectPptxEvidence(
           const row = rows[rowIndex];
           if (row.every((c) => !c)) continue;
           structureRowCount += 1;
+          const candidateKey = `pptx:${pres.id}:s18:t${tbl.tableIndex}:r${rowIndex}`;
+          const joined = row.join(" | ");
+          const chRaw = row.find((c) => /\d+\s*\+\s*\d+/.test(c)) ?? null;
+          const chMatch = chRaw?.match(/(\d+)\s*\+\s*(\d+(?:\.\d+)?)/);
+          const chainageMeters = chMatch
+            ? Number(chMatch[1]) * 1000 + Number(chMatch[2])
+            : null;
+          const spanRaw = row.find((c) => /\d+\s*[xX×]\s*\d+(?:\.\d+)?/.test(c)) ?? null;
+          const spanMatch = spanRaw?.match(/(\d+)\s*[xX×]\s*(\d+(?:\.\d+)?)/);
+          const numberOfSpans = spanMatch ? Number(spanMatch[1]) : null;
+          const lengthCandidate =
+            row.length >= 4 && /^\d+(?:\.\d+)?$/.test(row[3].trim())
+              ? Number(row[3].trim())
+              : spanMatch
+                ? Number(spanMatch[1]) * Number(spanMatch[2])
+                : null;
+          structureRows.push({
+            candidateKey,
+            fileName: pres.fileName,
+            slideNumber,
+            tableIndex: tbl.tableIndex,
+            rowIndex,
+            chainageRaw: chRaw,
+            chainageMeters,
+            spanArrangement: spanRaw,
+            numberOfSpans,
+            totalLengthM: lengthCandidate !== null && Number.isFinite(lengthCandidate) ? lengthCandidate : null,
+            structureType: tbl.tableIndex === 0 ? "Major Bridge" : "Viaduct",
+            rawSummary: joined,
+          });
           evidence.push(
             buildPptxEvidence({
-              candidateKey: `pptx:${pres.id}:s18:t${tbl.tableIndex}:r${rowIndex}`,
+              candidateKey,
               sourceRecordId: tbl.id,
               sourceRevision: revision,
               sourceLocation: {
@@ -416,6 +492,113 @@ export async function collectPptxEvidence(
             })
           );
         }
+      } else if (slideNumber >= 15 && slideNumber <= 17) {
+        for (let rowIndex = 1; rowIndex < rows.length; rowIndex += 1) {
+          const row = rows[rowIndex];
+          if (row.every((c) => !c)) continue;
+          const joined = row.join(" | ");
+          const desc = row[1] || row[0] || "";
+          const feat = row.slice(1).join(" ");
+          const candidateKey = `pptx:${pres.id}:s${slideNumber}:t${tbl.tableIndex}:r${rowIndex}`;
+          const totalNosMatch = feat.match(/total\s*=?\s*(\d+)\s*nos?/i) ?? feat.match(/(\d+)\s*nos?/i);
+          const lenKmMatch = feat.match(/(\d+(?:\.\d+)?)\s*km\b/i);
+          if (totalNosMatch || lenKmMatch) {
+            featureCounts.push({
+              candidateKey,
+              fileName: pres.fileName,
+              slideNumber,
+              tableIndex: tbl.tableIndex,
+              rowIndex,
+              category: desc.trim(),
+              count: totalNosMatch ? Number(totalNosMatch[1]) : null,
+              lengthKm: lenKmMatch ? Number(lenKmMatch[1]) : null,
+              rawValue: joined,
+            });
+            evidence.push(
+              buildPptxEvidence({
+                candidateKey,
+                sourceRecordId: tbl.id,
+                sourceRevision: revision,
+                sourceLocation: {
+                  sourceType: "PPTX",
+                  table: "pptx_tables",
+                  recordId: tbl.id,
+                  presentationId: pres.id,
+                  fileName: pres.fileName,
+                  slideNumber,
+                  tableIndex: tbl.tableIndex,
+                  rowIndex,
+                },
+                domainCategory: "STRUCTURE_ASSET",
+                scopeKey: `pptx_s${slideNumber}_feature_r${rowIndex}`,
+                originalValue: joined,
+                normalizedValue: totalNosMatch
+                  ? totalNosMatch[1]
+                  : lenKmMatch
+                    ? lenKmMatch[1]
+                    : null,
+                normalizedUnit: totalNosMatch ? "nos" : lenKmMatch ? "km" : null,
+                extractionStatus: tbl.extractionStatus,
+              })
+            );
+          }
+        }
+      } else if (slideNumber >= 38 && slideNumber <= 39) {
+        for (let rowIndex = 1; rowIndex < rows.length; rowIndex += 1) {
+          const row = rows[rowIndex];
+          if (row.every((c) => !c)) continue;
+          const attr = (row[0] ?? "").toLowerCase();
+          const valText = row.slice(1).filter(Boolean).join(" | ");
+          if (!attr || !valText) continue;
+          const candidateKey = `pptx:${pres.id}:s${slideNumber}:t${tbl.tableIndex}:r${rowIndex}`;
+          const qualifier: PptxTechnicalParamEvidence["qualifier"] = /existing/i.test(attr)
+            ? "EXISTING"
+            : /proposed/i.test(attr)
+              ? "PROPOSED"
+              : "UNKNOWN";
+
+          if (attr.includes("carriageway") && /(\d+)\s*lane/i.test(valText)) {
+            const laneNum = Number(valText.match(/(\d+)\s*lane/i)![1]);
+            technicalParams.push({
+              candidateKey,
+              fileName: pres.fileName,
+              slideNumber,
+              tableIndex: tbl.tableIndex,
+              rowIndex,
+              paramKey: "lane_count",
+              qualifier,
+              numericValue: laneNum,
+              unit: "lanes",
+              rawValue: `${row[0]}: ${valText}`,
+            });
+          } else if (attr.includes("design speed") && /(\d+(?:\.\d+)?)/.test(valText)) {
+            technicalParams.push({
+              candidateKey,
+              fileName: pres.fileName,
+              slideNumber,
+              tableIndex: tbl.tableIndex,
+              rowIndex,
+              paramKey: "design_speed",
+              qualifier,
+              numericValue: Number(valText.match(/(\d+(?:\.\d+)?)/)![1]),
+              unit: "km/h",
+              rawValue: `${row[0]}: ${valText}`,
+            });
+          } else if (attr.includes("formation") && /(\d+(?:\.\d+)?)/.test(valText)) {
+            technicalParams.push({
+              candidateKey,
+              fileName: pres.fileName,
+              slideNumber,
+              tableIndex: tbl.tableIndex,
+              rowIndex,
+              paramKey: "formation_width",
+              qualifier,
+              numericValue: Number(valText.match(/(\d+(?:\.\d+)?)/)![1]),
+              unit: "m",
+              rawValue: `${row[0]}: ${valText}`,
+            });
+          }
+        }
       }
     }
   }
@@ -427,5 +610,8 @@ export async function collectPptxEvidence(
     slideChainageRange,
     boqTableRows,
     structureRowCount,
+    structureRows,
+    featureCounts,
+    technicalParams,
   };
 }

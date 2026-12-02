@@ -12,13 +12,21 @@ import {
   type CrossDocReviewAction,
 } from "@/db/schema/cross-doc";
 import { datasetManifestFiles, datasetManifests } from "@/db/schema/datasets";
-import { documents } from "@/db/schema/documents";
+import { documents, pages } from "@/db/schema/documents";
+import {
+  extractedBoqItems,
+  extractedFacts,
+  extractedSchedules,
+  extractedStructures,
+  extractionResults,
+} from "@/db/schema/extraction";
 import { kmzDocuments } from "@/db/schema/kmz";
 import { pptxPresentations } from "@/db/schema/pptx";
 import { projects } from "@/db/schema/projects";
 import { xlsxWorkbooks } from "@/db/schema/xlsx";
 import { collectKmzEvidence } from "./adapters/kmz-adapter";
 import { collectManifestEvidence } from "./adapters/manifest-adapter";
+import { collectPdfEvidence } from "./adapters/pdf-adapter";
 import { collectPptxEvidence } from "./adapters/pptx-adapter";
 import { collectXlsxEvidence } from "./adapters/xlsx-adapter";
 import { resolveCrossDocIdentity } from "./identity-guard";
@@ -196,6 +204,48 @@ export async function computeCrossDocSnapshotHash(
     .where(eq(documents.projectId, projectId))
     .orderBy(asc(documents.id));
 
+  const pdfDocIds = docRows.map((d) => d.id);
+  const pdfPagesRows =
+    pdfDocIds.length > 0
+      ? await db
+          .select({
+            id: pages.id,
+            documentId: pages.documentId,
+            pageNumber: pages.pageNumber,
+          })
+          .from(pages)
+          .where(inArray(pages.documentId, pdfDocIds))
+          .orderBy(asc(pages.id))
+      : [];
+
+  const pdfExtractionRows = await db
+    .select({
+      id: extractionResults.id,
+      reviewStatus: extractionResults.reviewStatus,
+      verificationStatus: extractionResults.verificationStatus,
+      updatedAt: extractionResults.updatedAt,
+    })
+    .from(extractionResults)
+    .where(eq(extractionResults.projectId, projectId))
+    .orderBy(asc(extractionResults.id));
+
+  const [pdfFactCountRow] = await db
+    .select({ count: sql<number>`count(*)` })
+    .from(extractedFacts)
+    .where(eq(extractedFacts.projectId, projectId));
+  const [pdfBoqCountRow] = await db
+    .select({ count: sql<number>`count(*)` })
+    .from(extractedBoqItems)
+    .where(eq(extractedBoqItems.projectId, projectId));
+  const [pdfStructureCountRow] = await db
+    .select({ count: sql<number>`count(*)` })
+    .from(extractedStructures)
+    .where(eq(extractedStructures.projectId, projectId));
+  const [pdfScheduleCountRow] = await db
+    .select({ count: sql<number>`count(*)` })
+    .from(extractedSchedules)
+    .where(eq(extractedSchedules.projectId, projectId));
+
   const payload = {
     project,
     manifest: manifests.map((m) => ({
@@ -216,6 +266,14 @@ export async function computeCrossDocSnapshotHash(
     pptx: pptxRows,
     kmz: kmzRows,
     documents: docRows,
+    pdfPagesCount: pdfPagesRows.length,
+    pdfExtractions: pdfExtractionRows,
+    pdfStructuredCounts: {
+      facts: Number(pdfFactCountRow?.count ?? 0),
+      boq: Number(pdfBoqCountRow?.count ?? 0),
+      structures: Number(pdfStructureCountRow?.count ?? 0),
+      schedules: Number(pdfScheduleCountRow?.count ?? 0),
+    },
     ruleSetVersion: CROSS_DOC_RULE_SET_VERSION,
     toleranceConfig,
   };
@@ -628,6 +686,7 @@ export async function runCrossDocumentAudit(
       leaseDurationMs,
     });
     const kmz = await collectKmzEvidence(db, projectId);
+    const pdf = await collectPdfEvidence(db, projectId);
 
     const identityResolution = resolveCrossDocIdentity(
       {
@@ -642,6 +701,7 @@ export async function runCrossDocumentAudit(
         ...xlsx.identitySignals,
         ...pptx.identitySignals,
         ...kmz.identitySignals,
+        ...pdf.identitySignals,
       ]
     );
 
@@ -650,6 +710,7 @@ export async function runCrossDocumentAudit(
       ...xlsx.evidence,
       ...pptx.evidence,
       ...kmz.evidence,
+      ...pdf.evidence,
     ];
     const evidenceTruncated =
       allEvidenceRaw.length > CROSS_DOC_MAX_EVIDENCE_ITEMS;
@@ -664,6 +725,7 @@ export async function runCrossDocumentAudit(
       xlsx,
       pptx,
       kmz,
+      pdf,
       toleranceConfig,
     });
 

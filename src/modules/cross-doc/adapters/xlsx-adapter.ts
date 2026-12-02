@@ -38,6 +38,36 @@ export interface XlsxRecapRowEvidence {
   candidateKey: string;
 }
 
+export interface XlsxStructureRowEvidence {
+  candidateKey: string;
+  fileName: string;
+  sheetName: string;
+  rowNumber: number;
+  structureIdCode: string | null;
+  structureType: string | null;
+  chainageRaw: string | null;
+  chainageMeters: number | null;
+  spanArrangement: string | null;
+  numberOfSpans: number | null;
+  totalLengthM: number | null;
+  widthM: number | null;
+  proposal: string | null;
+  rawSummary: string;
+}
+
+export interface XlsxTechnicalParamEvidence {
+  candidateKey: string;
+  fileName: string;
+  sheetName: string;
+  rowNumber: number;
+  cellAddress: string | null;
+  paramKey: string;
+  qualifier: "EXISTING" | "PROPOSED" | "UNKNOWN";
+  numericValue: number | null;
+  unit: string | null;
+  rawValue: string;
+}
+
 export interface XlsxAdapterResult {
   evidence: CrossDocEvidenceCandidate[];
   identitySignals: CrossDocIdentitySignal[];
@@ -45,6 +75,8 @@ export interface XlsxAdapterResult {
   totalFormulaErrorCells: number;
   hiddenSheetCount: number;
   recapHamRows: XlsxRecapRowEvidence[];
+  structureRows?: XlsxStructureRowEvidence[];
+  technicalParams?: XlsxTechnicalParamEvidence[];
   hcrChainage: {
     startStationRaw: string | null;
     startStationMeters: number | null;
@@ -156,6 +188,8 @@ export async function collectXlsxEvidence(
   const identitySignals: CrossDocIdentitySignal[] = [];
   const sheetCoverages: CrossDocSheetCoverage[] = [];
   const recapHamRows: XlsxRecapRowEvidence[] = [];
+  const structureRows: XlsxStructureRowEvidence[] = [];
+  const technicalParams: XlsxTechnicalParamEvidence[] = [];
 
   let totalFormulaErrorCells = 0;
   let hiddenSheetCount = 0;
@@ -209,6 +243,20 @@ export async function collectXlsxEvidence(
       const isVcrSheet = trimmedName === "VCR";
       const isRecapHamSheet = trimmedName === "RECAP (HAM)";
       const isRecapEpcSheet = trimmedName === "RECAP (EPC)";
+      const isStructureSheet =
+        /^(?:summary\s*str\.?|major\s*bridge|minor\s*bridge(?:\s*\(\d+\))?|culvert|grade\s*sep[ae]rator|railway\s*structures|bridge)$/i.test(
+          trimmedName
+        );
+      const isLaneConfigSheet = /^lane\s*configuration$/i.test(trimmedName);
+      let structureHeaderMap: {
+        chainageCol?: number;
+        designChainageCol?: number;
+        typeCol?: number;
+        spanCol?: number;
+        lengthCol?: number;
+        widthCol?: number;
+        proposalCol?: number;
+      } | null = null;
 
       let scannedRows = 0;
       let lastRowNumber = 0;
@@ -333,9 +381,22 @@ export async function collectXlsxEvidence(
                 const lanes = cellNumericValue(cell);
                 if (lanes !== null) {
                   laneCount = lanes;
+                  const candKey = `xlsx:${ws.id}:U2`;
+                  technicalParams.push({
+                    candidateKey: candKey,
+                    fileName: wb.fileName,
+                    sheetName: ws.sheetName,
+                    rowNumber: row.rowNumber,
+                    cellAddress: "U2",
+                    paramKey: "lane_count",
+                    qualifier: "UNKNOWN",
+                    numericValue: lanes,
+                    unit: "lanes",
+                    rawValue: txt ?? String(lanes),
+                  });
                   evidence.push(
                     buildXlsxEvidence({
-                      candidateKey: `xlsx:${ws.id}:U2`,
+                      candidateKey: candKey,
                       sourceRecordId: row.id,
                       sourceRevision: wb.ingestedAt ?? wb.updatedAt,
                       sourceLocation: {
@@ -510,6 +571,191 @@ export async function collectXlsxEvidence(
                 );
               }
             }
+          } else if (isStructureSheet) {
+            const orderedCells = [...cells].sort(
+              (a, b) => (a.colIndex ?? 0) - (b.colIndex ?? 0)
+            );
+            const texts = orderedCells.map((c) => cellText(c) ?? "");
+            if (row.rowNumber <= 6 && !structureHeaderMap) {
+              const headerJoined = texts.join(" ").toLowerCase();
+              if (
+                headerJoined.includes("chainage") ||
+                headerJoined.includes("type of structure") ||
+                headerJoined.includes("span")
+              ) {
+                structureHeaderMap = {};
+                for (let idx = 0; idx < texts.length; idx += 1) {
+                  const h = texts[idx].toLowerCase();
+                  if (!h) continue;
+                  if (h.includes("design chainage") || h.includes("proposed chainage")) {
+                    structureHeaderMap.designChainageCol = idx;
+                  } else if (h.includes("chainage") && structureHeaderMap.chainageCol === undefined) {
+                    structureHeaderMap.chainageCol = idx;
+                  } else if (h.includes("type of structure") || h.includes("structure type")) {
+                    structureHeaderMap.typeCol = idx;
+                  } else if (h.includes("span") && structureHeaderMap.spanCol === undefined) {
+                    structureHeaderMap.spanCol = idx;
+                  } else if (h.includes("total length") || (h.includes("length") && structureHeaderMap.lengthCol === undefined)) {
+                    structureHeaderMap.lengthCol = idx;
+                  } else if ((h.includes("width") || h.includes("road top")) && structureHeaderMap.widthCol === undefined) {
+                    structureHeaderMap.widthCol = idx;
+                  } else if (h.includes("proposal") || h.includes("remarks")) {
+                    structureHeaderMap.proposalCol = idx;
+                  }
+                }
+                continue;
+              }
+            }
+
+            const nonEmpty = texts.filter(Boolean);
+            if (nonEmpty.length < 2) continue;
+            const joined = nonEmpty.join(" | ");
+            if (/^(?:summary|sub estimate|structure summary|total|sr\.?\s*no|#ref)/i.test(joined)) {
+              continue;
+            }
+
+            const typeMatch =
+              (structureHeaderMap?.typeCol !== undefined ? texts[structureHeaderMap.typeCol] : "") ||
+              nonEmpty.find((t) =>
+                /\b(major\s*bridge|minor\s*bridge|box\s*culvert|pipe\s*culvert|culvert|viaduct|vup|lvup|pup|rob|rub|underpass|grade\s*sep[ae]rator)\b/i.test(t)
+              ) ||
+              null;
+            if (!typeMatch) continue;
+
+            const chCol = structureHeaderMap?.designChainageCol ?? structureHeaderMap?.chainageCol;
+            const chainageCandidate =
+              (chCol !== undefined ? texts[chCol] : "") ||
+              nonEmpty.find((t) => /\d+\s*\+\s*\d+/.test(t)) ||
+              nonEmpty.find((t, i) => i > 0 && /^\d{4,6}(?:\.\d+)?$/.test(t.replace(/,/g, ""))) ||
+              null;
+
+            let chainageMeters: number | null = null;
+            if (chainageCandidate) {
+              chainageMeters = parseChainageMeters(chainageCandidate);
+              if (chainageMeters === null) {
+                const numCh = Number(chainageCandidate.replace(/,/g, ""));
+                if (Number.isFinite(numCh) && numCh >= 1000) {
+                  chainageMeters = numCh;
+                }
+              }
+            }
+
+            const spanText =
+              (structureHeaderMap?.spanCol !== undefined ? texts[structureHeaderMap.spanCol] : "") ||
+              nonEmpty.find((t) => /\d+\s*[xX×]\s*\d+(?:\.\d+)?/.test(t)) ||
+              (() => {
+                const xIdx = nonEmpty.findIndex((t) => /^[xX×]$/.test(t));
+                if (xIdx > 0 && xIdx + 1 < nonEmpty.length) {
+                  return `${nonEmpty[xIdx - 1]} x ${nonEmpty[xIdx + 1]}`;
+                }
+                return null;
+              })();
+
+            let numberOfSpans: number | null = null;
+            let spanDerivedLengthM: number | null = null;
+            if (spanText) {
+              const sm = spanText.match(/(\d+)\s*[xX×]\s*(\d+(?:\.\d+)?)/);
+              if (sm) {
+                numberOfSpans = Number(sm[1]);
+                spanDerivedLengthM = Number(sm[1]) * Number(sm[2]);
+              }
+            }
+
+            const lengthCellVal =
+              structureHeaderMap?.lengthCol !== undefined
+                ? Number((texts[structureHeaderMap.lengthCol] ?? "").replace(/,/g, ""))
+                : NaN;
+            const totalLengthM =
+              Number.isFinite(lengthCellVal) && lengthCellVal > 0
+                ? lengthCellVal
+                : spanDerivedLengthM;
+
+            const widthCellVal =
+              structureHeaderMap?.widthCol !== undefined
+                ? Number((texts[structureHeaderMap.widthCol] ?? "").replace(/,/g, ""))
+                : NaN;
+            const widthM = Number.isFinite(widthCellVal) && widthCellVal > 0 ? widthCellVal : null;
+
+            const proposal =
+              (structureHeaderMap?.proposalCol !== undefined ? texts[structureHeaderMap.proposalCol] : "") ||
+              nonEmpty.find((t) => /\b(retained|reconstruction|new\s*construction|widening)\b/i.test(t)) ||
+              null;
+
+            const candidateKey = `xlsx:${ws.id}:str:r${row.rowNumber}`;
+            structureRows.push({
+              candidateKey,
+              fileName: wb.fileName,
+              sheetName: ws.sheetName,
+              rowNumber: row.rowNumber,
+              structureIdCode: nonEmpty[0] && !/^\d+$/.test(nonEmpty[0]) ? nonEmpty[0] : null,
+              structureType: typeMatch,
+              chainageRaw: chainageCandidate,
+              chainageMeters,
+              spanArrangement: spanText,
+              numberOfSpans,
+              totalLengthM,
+              widthM,
+              proposal,
+              rawSummary: joined.slice(0, 200),
+            });
+
+            evidence.push(
+              buildXlsxEvidence({
+                candidateKey,
+                sourceRecordId: row.id,
+                sourceRevision: wb.ingestedAt ?? wb.updatedAt,
+                sourceLocation: {
+                  sourceType: "XLSX",
+                  table: "xlsx_sheet_rows",
+                  recordId: row.id,
+                  fileName: wb.fileName,
+                  worksheetId: ws.id,
+                  sheetName: ws.sheetName,
+                  rowNumber: row.rowNumber,
+                  note: typeMatch,
+                },
+                domainCategory: "STRUCTURE_ASSET",
+                scopeKey: `xlsx_struct_${ws.sheetName}_r${row.rowNumber}`,
+                originalValue: joined.slice(0, 200),
+                normalizedValue: totalLengthM !== null ? totalLengthM.toFixed(2) : null,
+                normalizedUnit: totalLengthM !== null ? "m" : null,
+                extractionStatus: "EXTRACTED",
+              })
+            );
+          } else if (isLaneConfigSheet) {
+            const orderedCells = [...cells].sort(
+              (a, b) => (a.colIndex ?? 0) - (b.colIndex ?? 0)
+            );
+            const texts = orderedCells.map((c) => cellText(c) ?? "");
+            const joined = texts.filter(Boolean).join(" | ");
+            const widthMatch = joined.match(
+              /\b(?:proposed\s*mcw|carriageway\s*width|formation\s*width|design\s*speed)\b[^0-9]*(\d+(?:\.\d+)?)/i
+            );
+            if (widthMatch) {
+              const val = Number(widthMatch[1]);
+              if (Number.isFinite(val) && val > 0) {
+                const isSpeed = /design\s*speed/i.test(widthMatch[0]);
+                const isFormation = /formation/i.test(widthMatch[0]);
+                const paramKey = isSpeed
+                  ? "design_speed"
+                  : isFormation
+                    ? "formation_width"
+                    : "carriageway_width";
+                const candKey = `xlsx:${ws.id}:param:r${row.rowNumber}`;
+                technicalParams.push({
+                  candidateKey: candKey,
+                  fileName: wb.fileName,
+                  sheetName: ws.sheetName,
+                  rowNumber: row.rowNumber,
+                  cellAddress: null,
+                  paramKey,
+                  qualifier: /existing/i.test(joined) ? "EXISTING" : "PROPOSED",
+                  numericValue: val,
+                  unit: isSpeed ? "km/h" : "m",
+                  rawValue: joined.slice(0, 160),
+                });
+              }
+            }
           }
         }
 
@@ -600,6 +846,8 @@ export async function collectXlsxEvidence(
     totalFormulaErrorCells,
     hiddenSheetCount,
     recapHamRows,
+    structureRows,
+    technicalParams,
     hcrChainage: {
       startStationRaw,
       startStationMeters,

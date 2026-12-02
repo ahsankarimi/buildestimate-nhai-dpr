@@ -28,6 +28,7 @@ export const CROSS_DOC_SOURCE_KINDS = [
   "XLSX",
   "PPTX",
   "KMZ",
+  "PDF",
   "PDF_MISSING",
 ] as const;
 

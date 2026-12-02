@@ -46,11 +46,13 @@ import {
 } from "@/modules/validation/types";
 import { validateBoqItems } from "@/modules/validation/validators/boq-validator";
 import { loadXlsxBoqValidationRows } from "@/modules/validation/adapters/xlsx-boq-adapter";
+import { IRC_MORTH_COMPLIANCE_RULES } from "@/modules/validation/standards/irc-morth-registry";
 import {
   parseLengthToMeters,
   validateProjectQuantities,
 } from "@/modules/validation/validators/quantity-validator";
 import { validateProjectSchedules } from "@/modules/validation/validators/schedule-validator";
+import { validateStandardsCompliance } from "@/modules/validation/validators/standards-validator";
 
 function safeJsonParse<T>(raw: string | null): T | null {
   if (!raw) {
@@ -140,7 +142,8 @@ export async function syncBuiltinRulesToDatabase(db: AppDatabase): Promise<void>
   const existingCodes = new Set(existing.map((r) => r.ruleCode));
   const now = new Date().toISOString();
 
-  for (const rule of BUILTIN_ENGINEERING_RULES) {
+  const allBuiltinRules = [...BUILTIN_ENGINEERING_RULES, ...IRC_MORTH_COMPLIANCE_RULES];
+  for (const rule of allBuiltinRules) {
     if (existingCodes.has(rule.ruleCode)) {
       continue;
     }
@@ -177,11 +180,12 @@ export async function syncBuiltinRulesToDatabase(db: AppDatabase): Promise<void>
 export async function listValidationRules(db: AppDatabase) {
   await syncBuiltinRulesToDatabase(db);
   const rows = await db.select().from(standardRules);
-  const builtinCodes = new Set(BUILTIN_ENGINEERING_RULES.map((r) => r.ruleCode));
+  const allBuiltinRules = [...BUILTIN_ENGINEERING_RULES, ...IRC_MORTH_COMPLIANCE_RULES];
+  const builtinCodes = new Set(allBuiltinRules.map((r) => r.ruleCode));
 
   return rows
     .map((row) => {
-      const builtin = BUILTIN_ENGINEERING_RULES.find((b) => b.ruleCode === row.ruleCode);
+      const builtin = allBuiltinRules.find((b) => b.ruleCode === row.ruleCode);
       const parsedExpr = safeJsonParse<Record<string, unknown>>(row.ruleExpressionJson);
       const isBuiltin = builtinCodes.has(row.ruleCode);
       const declarative =
@@ -582,6 +586,64 @@ export async function loadProjectValidationInputs(
           extractionStatus: f.extractionStatus,
         };
       }),
+    standardsContext: await (async () => {
+      const laneFact = factRows.find((f) => /numberOfLanes|lane/i.test(f.factKey));
+      const combinedLaneText = `${project.name ?? ""} ${laneFact?.factValue ?? ""}`;
+      const roadCategory = /4\s*-?\s*lan(?:e|ing)|four\s*-?\s*lan(?:e|ing)/i.test(combinedLaneText)
+        ? ("4-LANE" as const)
+        : /2\s*-?\s*lan(?:e|ing)|two\s*-?\s*lan(?:e|ing)/i.test(combinedLaneText)
+          ? ("2-LANE" as const)
+          : ("UNKNOWN" as const);
+
+      const terrainFact = factRows.find((f) => /terrain/i.test(f.factKey));
+      let terrain: "PLAIN_ROLLING" | "MOUNTAINOUS_STEEP" | "UNKNOWN" = "UNKNOWN";
+      if (terrainFact?.factValue) {
+        if (/plain|rolling/i.test(terrainFact.factValue)) terrain = "PLAIN_ROLLING";
+        else if (/mountain|steep|hilly/i.test(terrainFact.factValue)) terrain = "MOUNTAINOUS_STEEP";
+      }
+
+      const projDocs = await db
+        .select({ id: documents.id, fileName: documents.fileName })
+        .from(documents)
+        .where(eq(documents.projectId, projectId));
+      const schedDDoc = projDocs.find((d) => /schedule[\s_-]*d/i.test(d.fileName));
+      let governedStandard: string | null = null;
+      const scheduleDDeviations: string[] = [];
+
+      if (schedDDoc) {
+        const schedDPages = await db
+          .select({ pageNumber: pages.pageNumber, rawText: pages.rawText })
+          .from(pages)
+          .where(eq(pages.documentId, schedDDoc.id));
+        const allSchedDText = schedDPages.map((p) => p.rawText ?? "").join("\n");
+        const stdMatch =
+          (roadCategory === "4-LANE"
+            ? allSchedDText.match(/IRC\s*:\s*SP\s*:\s*84\s*-\s*\d{4}/i)
+            : null) ?? allSchedDText.match(/IRC\s*:\s*SP\s*:\s*\d+\s*-\s*\d{4}/i);
+        if (stdMatch) {
+          governedStandard = stdMatch[0].replace(/\s+/g, "").toUpperCase();
+        }
+        if (/deviation[\s\S]{0,400}median/i.test(allSchedDText) || /median\s+type\s*&\s*width/i.test(allSchedDText)) {
+          scheduleDDeviations.push("Median");
+        }
+        if (/width\s+of\s+(?:the\s+)?structures?/i.test(allSchedDText)) {
+          scheduleDDeviations.push("Width of Structure (Cl. 7.3)");
+        }
+        if (/intermediate\s+sight\s+distance/i.test(allSchedDText)) {
+          scheduleDDeviations.push("Sight Distance");
+        }
+      }
+
+      return {
+        projectName: project.name ?? null,
+        highwayNumber: project.highwayNumber ?? null,
+        projectType: project.projectType ?? null,
+        roadCategory,
+        terrain,
+        governedStandard,
+        scheduleDDeviations,
+      };
+    })(),
   };
 }
 
@@ -880,6 +942,14 @@ export async function runProjectValidation(
       activeCodeSet.has(c.ruleCode)
     );
     candidates.push(...schCandidates);
+
+    // Execute Phase 3B: Evidence-backed IRC / MoRTH Technical Compliance Checks
+    const stdCandidates = validateStandardsCompliance(
+      nonXlsxInputs,
+      tolerances,
+      activeCodeSet
+    );
+    candidates.push(...stdCandidates);
 
     // Execute Phase 4: Declarative custom rules + Unverified standard rule markers
     for (const rule of activeRules) {

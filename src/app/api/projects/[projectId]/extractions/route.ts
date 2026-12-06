@@ -1,5 +1,6 @@
 import type { NextRequest } from "next/server";
 import { formatZodErrors, jsonError, jsonOk } from "@/lib/api-response";
+import { enforcePublicProjectScope } from "@/lib/public-demo";
 import { handleExtractionApiError } from "@/modules/extraction/http-errors";
 import { listExtractionsQuerySchema } from "@/modules/extraction/schemas";
 import { listProjectExtractions } from "@/modules/extraction/service";
@@ -29,6 +30,15 @@ export async function GET(
   }
 
   try {
+    const scopeGuard = await enforcePublicProjectScope({
+      request,
+      projectId,
+      mode: "read",
+    });
+    if (scopeGuard) {
+      return scopeGuard;
+    }
+
     const data = await listProjectExtractions(projectId, parsed.data);
     return jsonOk(data, 200);
   } catch (error) {

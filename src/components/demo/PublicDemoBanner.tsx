@@ -9,6 +9,8 @@ interface DemoStatusPayload {
   authenticated: boolean;
   canonicalProjectId: string;
   sandboxProjectId: string;
+  visitorWorkspaceProjectId?: string | null;
+  visitorWorkspaceExpiresAt?: string | null;
   storageDisabled: boolean;
   ocrDisabled: boolean;
 }
@@ -18,6 +20,7 @@ export function PublicDemoBanner() {
   const router = useRouter();
   const [status, setStatus] = useState<DemoStatusPayload | null>(null);
   const [resetting, setResetting] = useState(false);
+  const [workspaceBusy, setWorkspaceBusy] = useState(false);
   const [resetMessage, setResetMessage] = useState<string | null>(null);
 
   useEffect(() => {
@@ -41,8 +44,69 @@ export function PublicDemoBanner() {
     return null;
   }
 
-  const inSandbox = pathname.includes(status.sandboxProjectId);
+  const inWorkspace = Boolean(
+    status.visitorWorkspaceProjectId &&
+      pathname.includes(status.visitorWorkspaceProjectId)
+  );
   const inCanonical = pathname.includes(status.canonicalProjectId);
+
+  async function handleCreateWorkspace() {
+    setWorkspaceBusy(true);
+    setResetMessage(null);
+    try {
+      const res = await fetch("/api/demo/workspace", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ seedSampleData: true }),
+      });
+      const body = (await res.json().catch(() => null)) as {
+        project?: { id: string };
+        error?: string;
+      } | null;
+      if (!res.ok || !body?.project?.id) {
+        setResetMessage(body?.error ?? "Failed to create isolated workspace.");
+        return;
+      }
+      setStatus((prev) =>
+        prev ? { ...prev, visitorWorkspaceProjectId: body.project!.id } : prev
+      );
+      router.push(`/projects/${body.project.id}/review`);
+    } catch {
+      setResetMessage("Network error while creating workspace.");
+    } finally {
+      setWorkspaceBusy(false);
+    }
+  }
+
+  async function handleDeleteWorkspace() {
+    setWorkspaceBusy(true);
+    setResetMessage(null);
+    try {
+      const res = await fetch("/api/demo/workspace", { method: "DELETE" });
+      if (!res.ok) {
+        setResetMessage("Failed to close workspace.");
+        return;
+      }
+      setStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              visitorWorkspaceProjectId: null,
+              visitorWorkspaceExpiresAt: null,
+            }
+          : prev
+      );
+      if (inWorkspace) {
+        router.push("/");
+      } else {
+        router.refresh();
+      }
+    } catch {
+      setResetMessage("Network error while closing workspace.");
+    } finally {
+      setWorkspaceBusy(false);
+    }
+  }
 
   async function handleAdminReset() {
     setResetting(true);
@@ -79,20 +143,21 @@ export function PublicDemoBanner() {
             <span className="rounded bg-amber-200 px-1.5 py-0.5 text-[11px] uppercase tracking-wide text-amber-900">
               NHAI Hackathon Preview
             </span>
-            {inSandbox ? (
+            {inWorkspace ? (
               <span>
-                Shared Temporary Sandbox — changes are visible to other demo
-                visitors and may be reset.
+                Isolated Visitor Workspace — private to your browser session
+                (auto-expires after 4 hours).
               </span>
             ) : inCanonical ? (
               <span>
-                Canonical NH-753B Showcase (Read-Only) — switch to the Demo
-                Sandbox to test validation, cross-doc runs, and reviews.
+                Canonical NH-753B Showcase (Read-Only) — create your own
+                isolated workspace to run validation, cross-doc checks, and
+                reviews.
               </span>
             ) : (
               <span>
-                Public Interactive Demo — explore NH-753B (read-only) or try
-                interactive workflows in the Shared Temporary Sandbox.
+                Public Interactive Preview — explore NH-753B (read-only) or
+                create your own isolated workspace.
               </span>
             )}
           </div>
@@ -116,12 +181,33 @@ export function PublicDemoBanner() {
           >
             Explore NH-753B Showcase
           </Link>
-          <Link
-            href={`/projects/${status.sandboxProjectId}/review`}
-            className="rounded-md bg-slate-900 px-2.5 py-1 font-medium text-white hover:bg-slate-800"
-          >
-            Try Interactive Sandbox
-          </Link>
+          {status.visitorWorkspaceProjectId ? (
+            <>
+              <Link
+                href={`/projects/${status.visitorWorkspaceProjectId}/review`}
+                className="rounded-md bg-slate-900 px-2.5 py-1 font-medium text-white hover:bg-slate-800"
+              >
+                Open My Workspace
+              </Link>
+              <button
+                type="button"
+                onClick={handleDeleteWorkspace}
+                disabled={workspaceBusy}
+                className="rounded-md border border-slate-300 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+              >
+                {workspaceBusy ? "Closing..." : "Close Workspace"}
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              onClick={handleCreateWorkspace}
+              disabled={workspaceBusy}
+              className="rounded-md bg-slate-900 px-2.5 py-1 font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+            >
+              {workspaceBusy ? "Creating..." : "Create My Workspace"}
+            </button>
+          )}
           {status.authenticated ? (
             <button
               type="button"

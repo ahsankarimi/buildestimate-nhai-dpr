@@ -1,6 +1,7 @@
 import type { NextRequest } from "next/server";
 import { z } from "zod";
 import { formatZodErrors, jsonError, jsonOk } from "@/lib/api-response";
+import { enforcePublicProjectScope } from "@/lib/public-demo";
 import {
   getKmzDocumentPaginatedOverview,
   KMZ_DEFAULT_PLACEMARK_PAGE_LIMIT,
@@ -32,6 +33,15 @@ export async function GET(request: NextRequest, context: RouteContext) {
     const validProjectId = parseUuidParam(projectId);
     if (!validProjectId) {
       return invalidUuidResponse("projectId");
+    }
+
+    const scopeGuard = await enforcePublicProjectScope({
+      request,
+      projectId: validProjectId,
+      mode: "read",
+    });
+    if (scopeGuard) {
+      return scopeGuard;
     }
 
     const validKmzDocumentId = parseUuidParam(kmzDocumentId);

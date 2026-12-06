@@ -7,6 +7,7 @@ export const IMPORT_TABLE_ORDER = [
   "projects",
   "standard_rules",
   // Level 1 (depend on projects)
+  "visitor_workspaces",
   "dataset_manifests",
   "documents",
   "validation_jobs",
@@ -366,9 +367,13 @@ export async function runCuratedTursoImport(
       }
     }
 
+    const OPTIONAL_RUNTIME_TABLES = new Set<string>(["visitor_workspaces"]);
     const tableColumns = new Map<string, string[]>();
     for (const tbl of IMPORT_TABLE_ORDER) {
       if (!sourceTables.has(tbl)) {
+        if (OPTIONAL_RUNTIME_TABLES.has(tbl)) {
+          continue;
+        }
         throw new Error(`Expected table "${tbl}" not found in source database`);
       }
       const srcCols = await getTableColumns(source, tbl);
@@ -405,7 +410,10 @@ export async function runCuratedTursoImport(
     let totalBatches = 0;
 
     for (const tbl of IMPORT_TABLE_ORDER) {
-      const cols = tableColumns.get(tbl)!;
+      const cols = tableColumns.get(tbl);
+      if (!cols) {
+        continue;
+      }
       const sourceRows = await getRowCount(source, tbl);
       const targetRowsBefore = await getRowCount(target, tbl);
       totalSourceRows += sourceRows;

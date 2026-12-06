@@ -2,6 +2,7 @@ import type { NextRequest } from "next/server";
 import { formatZodErrors, jsonError, jsonOk } from "@/lib/api-response";
 import { getEnv } from "@/lib/env";
 import { logger } from "@/lib/logger";
+import { enforcePublicProjectScope } from "@/lib/public-demo";
 import { handleDocumentApiError } from "@/modules/documents/http-errors";
 import { uploadDocumentMetadataSchema } from "@/modules/documents/schemas";
 import {
@@ -17,6 +18,15 @@ export async function GET(
   const { projectId } = await context.params;
 
   try {
+    const scopeGuard = await enforcePublicProjectScope({
+      request,
+      projectId,
+      mode: "read",
+    });
+    if (scopeGuard) {
+      return scopeGuard;
+    }
+
     const result = await listProjectDocuments(projectId);
     return jsonOk(result, 200);
   } catch (error) {
@@ -32,6 +42,15 @@ export async function POST(
   context: { params: Promise<{ projectId: string }> }
 ) {
   const { projectId } = await context.params;
+
+  const scopeGuard = await enforcePublicProjectScope({
+    request,
+    projectId,
+    mode: "write",
+  });
+  if (scopeGuard) {
+    return scopeGuard;
+  }
 
   const storageProvider = getEnv().STORAGE_PROVIDER;
   if (storageProvider === "disabled") {

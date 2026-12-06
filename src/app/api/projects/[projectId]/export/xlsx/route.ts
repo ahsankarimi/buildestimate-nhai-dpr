@@ -2,6 +2,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { getDb } from "@/db";
 import { jsonError } from "@/lib/api-response";
 import { logger } from "@/lib/logger";
+import { enforcePublicProjectScope } from "@/lib/public-demo";
 import {
   ReportNotFoundError,
   buildDprReviewReport,
@@ -20,12 +21,21 @@ function sanitizeFilenamePart(raw: string): string {
   return cleaned || "dpr-project";
 }
 
-export async function GET(_request: NextRequest, context: RouteContext) {
+export async function GET(request: NextRequest, context: RouteContext) {
   try {
     const { projectId } = await context.params;
     const validId = parseUuidParam(projectId);
     if (!validId) {
       return invalidUuidResponse("projectId");
+    }
+
+    const scopeGuard = await enforcePublicProjectScope({
+      request,
+      projectId: validId,
+      mode: "read",
+    });
+    if (scopeGuard) {
+      return scopeGuard;
     }
 
     const report = await buildDprReviewReport(getDb(), validId);

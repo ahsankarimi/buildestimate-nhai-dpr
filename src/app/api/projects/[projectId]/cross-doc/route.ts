@@ -1,6 +1,7 @@
 import type { NextRequest } from "next/server";
 import { getDb } from "@/db";
 import { formatZodErrors, jsonError, jsonOk } from "@/lib/api-response";
+import { enforcePublicProjectScope } from "@/lib/public-demo";
 import {
   handleCrossDocRouteError,
   invalidUuidResponse,
@@ -19,6 +20,15 @@ export async function GET(request: NextRequest, context: RouteContext) {
     const validId = parseUuidParam(projectId);
     if (!validId) {
       return invalidUuidResponse("projectId");
+    }
+
+    const scopeGuard = await enforcePublicProjectScope({
+      request,
+      projectId: validId,
+      mode: "read",
+    });
+    if (scopeGuard) {
+      return scopeGuard;
     }
 
     const searchParams = new URL(request.url).searchParams;

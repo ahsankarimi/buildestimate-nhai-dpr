@@ -1,6 +1,7 @@
 import type { NextRequest } from "next/server";
 import { getDb } from "@/db";
 import { formatZodErrors, jsonError, jsonOk } from "@/lib/api-response";
+import { enforcePublicProjectScope } from "@/lib/public-demo";
 import {
   handleCrossDocRouteError,
   invalidUuidResponse,
@@ -23,6 +24,15 @@ export async function POST(request: NextRequest, context: RouteContext) {
     const validFindingId = parseUuidParam(findingId);
     if (!validFindingId) {
       return invalidUuidResponse("findingId");
+    }
+
+    const scopeGuard = await enforcePublicProjectScope({
+      request,
+      projectId: validProjectId,
+      mode: "write",
+    });
+    if (scopeGuard) {
+      return scopeGuard;
     }
 
     let rawBody: unknown;

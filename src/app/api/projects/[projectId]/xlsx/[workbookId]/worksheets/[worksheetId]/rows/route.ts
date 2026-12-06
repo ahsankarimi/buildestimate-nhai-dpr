@@ -1,6 +1,7 @@
 import type { NextRequest } from "next/server";
 import { z } from "zod";
 import { formatZodErrors, jsonError, jsonOk } from "@/lib/api-response";
+import { enforcePublicProjectScope } from "@/lib/public-demo";
 import {
   getWorksheetRows,
   XLSX_MAX_ROW_PAGE_LIMIT,
@@ -33,6 +34,14 @@ interface RouteContext {
 export async function GET(request: NextRequest, context: RouteContext) {
   try {
     const { projectId, workbookId, worksheetId } = await context.params;
+    const scopeGuard = await enforcePublicProjectScope({
+      request,
+      projectId,
+      mode: "read",
+    });
+    if (scopeGuard) {
+      return scopeGuard;
+    }
     const validProjectId = parseUuidParam(projectId);
     if (!validProjectId) {
       return invalidUuidResponse("projectId");

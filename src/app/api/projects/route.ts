@@ -4,11 +4,12 @@ import { formatZodErrors, jsonError, jsonOk } from "@/lib/api-response";
 import { getEnv } from "@/lib/env";
 import { logger } from "@/lib/logger";
 import {
+  getRequestVisitorWorkspacePayload,
   isAllowedPublicProjectId,
   isPublicInteractiveDemoActive,
   isRequestAuthenticatedSession,
 } from "@/lib/public-demo";
-import { ensureSandboxInitialized } from "@/modules/demo-sandbox/service";
+import { getActiveVisitorWorkspace } from "@/modules/workspaces/service";
 import {
   createProjectSchema,
   listProjectsQuerySchema,
@@ -45,15 +46,24 @@ export async function GET(request: NextRequest) {
       isPublicInteractiveDemoActive(env) &&
       !(await isRequestAuthenticatedSession(request));
 
+    let activeVisitorProjectId: string | null = null;
     if (isPublicDemo) {
-      await ensureSandboxInitialized(getDb());
+      const wsPayload = await getRequestVisitorWorkspacePayload(request);
+      if (wsPayload) {
+        const activeWs = await getActiveVisitorWorkspace(getDb(), {
+          workspaceId: wsPayload.wid,
+          projectId: wsPayload.pid,
+          jti: wsPayload.jti,
+        });
+        activeVisitorProjectId = activeWs?.projectId ?? null;
+      }
     }
 
     const result = await listProjects(parsedQuery.data);
 
     if (isPublicDemo) {
       const visibleProjects = result.projects.filter((project) =>
-        isAllowedPublicProjectId(project.id, env)
+        isAllowedPublicProjectId(project.id, env, activeVisitorProjectId)
       );
       return jsonOk(
         {
@@ -88,6 +98,12 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
+  if (!(await isRequestAuthenticatedSession(request))) {
+    return jsonError(
+      "Admin authentication required to create standalone projects.",
+      401
+    );
+  }
   let body: unknown;
   try {
     body = await request.json();

@@ -46,6 +46,7 @@ import {
 } from "./validation";
 
 export * from "./projects";
+export * from "./workspaces";
 export * from "./documents";
 export * from "./datasets";
 export * from "./xlsx";

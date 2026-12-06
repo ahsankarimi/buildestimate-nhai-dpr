@@ -1,6 +1,7 @@
 import type { NextRequest } from "next/server";
 import { getDb } from "@/db";
 import { jsonOk } from "@/lib/api-response";
+import { enforcePublicProjectScope } from "@/lib/public-demo";
 import {
   handleCrossDocRouteError,
   invalidUuidResponse,
@@ -12,7 +13,7 @@ interface RouteContext {
   params: Promise<{ projectId: string; findingId: string }>;
 }
 
-export async function GET(_request: NextRequest, context: RouteContext) {
+export async function GET(request: NextRequest, context: RouteContext) {
   try {
     const { projectId, findingId } = await context.params;
     const validProjectId = parseUuidParam(projectId);
@@ -22,6 +23,15 @@ export async function GET(_request: NextRequest, context: RouteContext) {
     const validFindingId = parseUuidParam(findingId);
     if (!validFindingId) {
       return invalidUuidResponse("findingId");
+    }
+
+    const scopeGuard = await enforcePublicProjectScope({
+      request,
+      projectId: validProjectId,
+      mode: "read",
+    });
+    if (scopeGuard) {
+      return scopeGuard;
     }
 
     const detail = await getCrossDocFindingDetail(

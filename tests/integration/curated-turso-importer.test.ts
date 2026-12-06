@@ -332,7 +332,7 @@ describe("curated Turso importer", () => {
     expect(firstReport.totalSourceRows).toBe(12);
     expect(firstReport.totalRowsInserted).toBe(12);
     expect(firstReport.foreignKeyViolations).toBe(0);
-    expect(firstReport.targetMigrationCount).toBe(10);
+    expect(firstReport.targetMigrationCount).toBe(11);
 
     // Simulate interrupted run by deleting grandchild geometry, then resume
     const resumeClient = createClient({ url: `file:${targetPath}` });
@@ -410,7 +410,7 @@ describe("curated Turso importer", () => {
       expect(report.totalSourceRows).toBe(44286);
       expect(report.totalRowsInserted).toBe(report.totalSourceRows);
       expect(report.foreignKeyViolations).toBe(0);
-      expect(report.targetMigrationCount).toBe(10);
+      expect(report.targetMigrationCount).toBe(11);
 
       // Re-run to verify idempotent resume on full curated dataset
       const rerun = await runCuratedTursoImport({

@@ -1,6 +1,7 @@
 import type { NextRequest } from "next/server";
 import { getDb } from "@/db";
 import { formatZodErrors, jsonError, jsonOk } from "@/lib/api-response";
+import { enforcePublicProjectScope } from "@/lib/public-demo";
 import {
   createObservationBodySchema,
   handleReviewDashboardRouteError,
@@ -23,6 +24,15 @@ export async function GET(request: NextRequest, context: RouteContext) {
     const validProjectId = parseUuidParam(projectId);
     if (!validProjectId) {
       return invalidUuidResponse("projectId");
+    }
+
+    const scopeGuard = await enforcePublicProjectScope({
+      request,
+      projectId: validProjectId,
+      mode: "read",
+    });
+    if (scopeGuard) {
+      return scopeGuard;
     }
 
     const searchParams = new URL(request.url).searchParams;
@@ -60,6 +70,15 @@ export async function POST(request: NextRequest, context: RouteContext) {
     const validProjectId = parseUuidParam(projectId);
     if (!validProjectId) {
       return invalidUuidResponse("projectId");
+    }
+
+    const scopeGuard = await enforcePublicProjectScope({
+      request,
+      projectId: validProjectId,
+      mode: "write",
+    });
+    if (scopeGuard) {
+      return scopeGuard;
     }
 
     let rawBody: unknown;

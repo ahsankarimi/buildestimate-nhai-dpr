@@ -5,18 +5,24 @@ import {
   DEMO_SESSION_COOKIE_NAME,
   isDemoAuthActive,
   verifyDemoSessionToken,
+  verifyVisitorWorkspaceToken,
+  VISITOR_WORKSPACE_COOKIE_NAME,
+  type VisitorWorkspacePayload,
 } from "./auth";
+import { getDb } from "@/db";
+import { getActiveVisitorWorkspace } from "@/modules/workspaces/service";
 import { getEnv, type AppEnv } from "./env";
 import { checkSlidingWindowRateLimit, type RateLimitRule } from "./rate-limit";
 
 export const PUBLIC_DEMO_RATE_LIMITS: Record<
-  "read" | "export" | "run" | "write",
+  "read" | "export" | "run" | "write" | "workspace",
   RateLimitRule
 > = {
   read: { windowMs: 60_000, maxRequests: 180 },
   export: { windowMs: 5 * 60_000, maxRequests: 15 },
   run: { windowMs: 5 * 60_000, maxRequests: 10 },
   write: { windowMs: 5 * 60_000, maxRequests: 30 },
+  workspace: { windowMs: 15 * 60_000, maxRequests: 8 },
 };
 
 /**
@@ -51,12 +57,20 @@ export function isPublicInteractiveDemoActive(
 
 export function isAllowedPublicProjectId(
   projectId: string,
-  env: Pick<AppEnv, "PUBLIC_CANONICAL_PROJECT_ID" | "PUBLIC_SANDBOX_PROJECT_ID">
+  env: Pick<AppEnv, "PUBLIC_CANONICAL_PROJECT_ID">,
+  visitorWorkspaceProjectId?: string | null
 ): boolean {
-  return (
-    projectId === env.PUBLIC_CANONICAL_PROJECT_ID ||
-    projectId === env.PUBLIC_SANDBOX_PROJECT_ID
-  );
+  const pid = projectId.toLowerCase();
+  if (pid === env.PUBLIC_CANONICAL_PROJECT_ID.toLowerCase()) {
+    return true;
+  }
+  if (
+    visitorWorkspaceProjectId &&
+    pid === visitorWorkspaceProjectId.toLowerCase()
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export interface PublicDemoEvaluation {
@@ -94,6 +108,7 @@ const API_PROJECT_SANDBOX_WRITE_REGEX =
 const API_NON_PROJECT_GET_PATTERNS = [
   /^\/api\/projects$/i,
   /^\/api\/demo\/status$/i,
+  /^\/api\/demo\/workspace$/i,
   /^\/api\/validation\/rules$/i,
   /^\/api\/findings\/[0-9a-f-]{36}$/i,
   /^\/api\/validations\/jobs\/[0-9a-f-]{36}$/i,
@@ -121,7 +136,8 @@ export function evaluatePublicDemoRequest(
     | "PUBLIC_CANONICAL_PROJECT_ID"
     | "PUBLIC_SANDBOX_PROJECT_ID"
   >,
-  clientIp: string = "anonymous"
+  clientIp: string = "anonymous",
+  visitorWorkspaceProjectId?: string | null
 ): PublicDemoEvaluation {
   if (!isPublicInteractiveDemoActive(env)) {
     return { allowed: false, status: 401, reason: "Authentication required." };
@@ -142,11 +158,11 @@ export function evaluatePublicDemoRequest(
     if (projMatch) {
       const projectId = projMatch[1]!.toLowerCase();
       const suffix = projMatch[2] ?? "";
-      if (!isAllowedPublicProjectId(projectId, env)) {
+      if (!isAllowedPublicProjectId(projectId, env, visitorWorkspaceProjectId)) {
         return {
           allowed: false,
           status: 403,
-          reason: "Project is not available in the public hackathon demo.",
+          reason: "Project is not available in your workspace.",
         };
       }
       if (PUBLIC_PROJECT_GET_SUFFIXES.has(suffix)) {
@@ -159,16 +175,18 @@ export function evaluatePublicDemoRequest(
   // 2. API routes
   let rateBucket: keyof typeof PUBLIC_DEMO_RATE_LIMITS | undefined;
 
-  if (isRead) {
+  if (pathname === "/api/demo/workspace" && (isRead || upperMethod === "POST" || upperMethod === "DELETE")) {
+    rateBucket = isRead ? "read" : "workspace";
+  } else if (isRead) {
     const apiProjMatch = API_PROJECT_GET_REGEX.exec(pathname);
     if (apiProjMatch) {
       const projectId = apiProjMatch[1]!.toLowerCase();
       const subPath = apiProjMatch[2] ?? "";
-      if (!isAllowedPublicProjectId(projectId, env)) {
+      if (!isAllowedPublicProjectId(projectId, env, visitorWorkspaceProjectId)) {
         return {
           allowed: false,
           status: 403,
-          reason: "Project is not available in the public hackathon demo.",
+          reason: "Project is not available in your workspace.",
         };
       }
       rateBucket =
@@ -195,19 +213,23 @@ export function evaluatePublicDemoRequest(
 
     if (scopedMatch) {
       const projectId = scopedMatch[1]!.toLowerCase();
-      if (projectId === env.PUBLIC_CANONICAL_PROJECT_ID) {
+      if (projectId === env.PUBLIC_CANONICAL_PROJECT_ID.toLowerCase()) {
         return {
           allowed: false,
           status: 403,
           reason:
-            "Canonical NH-753B showcase project is strictly read-only. Switch to the Demo Sandbox to test interactive features.",
+            "Canonical NH-753B showcase project is strictly read-only. Create your own isolated workspace to run interactive checks.",
         };
       }
-      if (projectId !== env.PUBLIC_SANDBOX_PROJECT_ID) {
+      if (
+        !visitorWorkspaceProjectId ||
+        projectId !== visitorWorkspaceProjectId.toLowerCase()
+      ) {
         return {
           allowed: false,
           status: 403,
-          reason: "Mutations are restricted to the Demo Sandbox project.",
+          reason:
+            "Mutations are restricted to your own isolated visitor workspace.",
         };
       }
       rateBucket = runMatch ? "run" : "write";
@@ -215,7 +237,14 @@ export function evaluatePublicDemoRequest(
       upperMethod === "PATCH" &&
       API_NON_PROJECT_SANDBOX_WRITE_PATTERNS.some((re) => re.test(pathname))
     ) {
-      // Route handler will verify the target entity belongs strictly to PUBLIC_SANDBOX_PROJECT_ID.
+      if (!visitorWorkspaceProjectId) {
+        return {
+          allowed: false,
+          status: 403,
+          reason: "An active isolated visitor workspace is required for this operation.",
+        };
+      }
+      // Route handler will verify the target entity belongs strictly to the visitor's workspace.
       rateBucket = "write";
     } else {
       return {
@@ -281,8 +310,45 @@ export async function isRequestAuthenticatedSession(
   return session !== null;
 }
 
+export async function getRequestVisitorWorkspacePayload(
+  request?: NextRequest
+): Promise<VisitorWorkspacePayload | null> {
+  const env = getEnv();
+  const secret = env.DEMO_SESSION_SECRET;
+  if (!secret) {
+    return null;
+  }
+  let token: string | undefined;
+  if (request) {
+    token = request.cookies.get(VISITOR_WORKSPACE_COOKIE_NAME)?.value;
+  } else {
+    const cookieStore = await cookies();
+    token = cookieStore.get(VISITOR_WORKSPACE_COOKIE_NAME)?.value;
+  }
+  return verifyVisitorWorkspaceToken(token, secret);
+}
+
+export async function getActiveVisitorWorkspaceProjectId(
+  request?: NextRequest
+): Promise<string | null> {
+  try {
+    const payload = await getRequestVisitorWorkspacePayload(request);
+    if (!payload) {
+      return null;
+    }
+    const activeWs = await getActiveVisitorWorkspace(getDb(), {
+      workspaceId: payload.wid,
+      projectId: payload.pid,
+      jti: payload.jti,
+    });
+    return activeWs?.projectId ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Enforces server-side project scope for non-[projectId] routes (GET and PATCH/POST)
+ * Enforces server-side project scope for all project/entity routes (GET and PATCH/POST/DELETE)
  * when an unauthenticated visitor accesses the public interactive demo.
  */
 export async function enforcePublicProjectScope(options: {
@@ -307,29 +373,42 @@ export async function enforcePublicProjectScope(options: {
     );
   }
 
+  const wsPayload = await getRequestVisitorWorkspacePayload(options.request);
+  let activeVisitorProjectId: string | null = null;
+  if (wsPayload) {
+    const activeWs = await getActiveVisitorWorkspace(getDb(), {
+      workspaceId: wsPayload.wid,
+      projectId: wsPayload.pid,
+      jti: wsPayload.jti,
+    });
+    if (activeWs) {
+      activeVisitorProjectId = activeWs.projectId.toLowerCase();
+    }
+  }
+
   if (options.mode === "read") {
-    if (!isAllowedPublicProjectId(pid, env)) {
+    if (!isAllowedPublicProjectId(pid, env, activeVisitorProjectId)) {
       return NextResponse.json(
-        { error: "Project is not available in the public hackathon demo." },
+        { error: "Project is not available in your workspace." },
         { status: 403 }
       );
     }
     return null;
   }
 
-  // Write mode: strictly sandbox only
-  if (pid === env.PUBLIC_CANONICAL_PROJECT_ID) {
+  // Write mode: strictly the visitor's own active workspace only
+  if (pid === env.PUBLIC_CANONICAL_PROJECT_ID.toLowerCase()) {
     return NextResponse.json(
       {
         error:
-          "Canonical NH-753B showcase project is strictly read-only. Use the Demo Sandbox for interactive reviews.",
+          "Canonical NH-753B showcase project is strictly read-only. Create your own isolated workspace for interactive reviews.",
       },
       { status: 403 }
     );
   }
-  if (pid !== env.PUBLIC_SANDBOX_PROJECT_ID) {
+  if (!activeVisitorProjectId || pid !== activeVisitorProjectId) {
     return NextResponse.json(
-      { error: "Public mutations are restricted to the Demo Sandbox project." },
+      { error: "Public mutations are restricted to your own isolated workspace." },
       { status: 403 }
     );
   }

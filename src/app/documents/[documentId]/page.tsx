@@ -2,16 +2,8 @@ import { notFound } from "next/navigation";
 import { connection } from "next/server";
 import { Suspense } from "react";
 import { DocumentViewerClient } from "@/components/documents/DocumentViewerClient";
-import { getEnv } from "@/lib/env";
-import {
-  isAllowedPublicProjectId,
-  isPublicInteractiveDemoActive,
-  isRequestAuthenticatedSession,
-} from "@/lib/public-demo";
-import {
-  DocumentNotFoundError,
-  getDocumentPages,
-} from "@/modules/documents/service";
+import { DocumentNotFoundError } from "@/modules/documents/service";
+import { loadDocumentViewerData } from "@/modules/workspaces/ssr-loaders";
 
 async function DocumentViewerLoader({
   params,
@@ -29,12 +21,9 @@ async function DocumentViewerLoader({
       ? parsedPage
       : undefined;
 
-  let result: Awaited<ReturnType<typeof getDocumentPages>>;
+  let result: Awaited<ReturnType<typeof loadDocumentViewerData>>;
   try {
-    result = await getDocumentPages(documentId, {
-      limit: 200,
-      offset: 0,
-    });
+    result = await loadDocumentViewerData(documentId);
   } catch (error) {
     if (error instanceof DocumentNotFoundError) {
       notFound();
@@ -42,12 +31,7 @@ async function DocumentViewerLoader({
     throw error;
   }
 
-  const env = getEnv();
-  if (
-    isPublicInteractiveDemoActive(env) &&
-    !(await isRequestAuthenticatedSession()) &&
-    !isAllowedPublicProjectId(result.document.projectId, env)
-  ) {
+  if (!result) {
     notFound();
   }
 

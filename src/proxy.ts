@@ -5,6 +5,8 @@ import {
   sanitizeRedirectPath,
   validateSameOriginRequest,
   verifyDemoSessionToken,
+  verifyVisitorWorkspaceToken,
+  VISITOR_WORKSPACE_COOKIE_NAME,
 } from "@/lib/auth";
 import { getEnv } from "@/lib/env";
 import {
@@ -92,11 +94,14 @@ export async function proxy(request: NextRequest) {
   }
 
   if (!session) {
+    const wsToken = request.cookies.get(VISITOR_WORKSPACE_COOKIE_NAME)?.value;
+    const wsPayload = await verifyVisitorWorkspaceToken(wsToken, secret);
     const publicEval = evaluatePublicDemoRequest(
       pathname,
       request.method,
       env,
-      extractClientIp(request)
+      extractClientIp(request),
+      wsPayload?.pid ?? null
     );
     if (publicEval.allowed) {
       return NextResponse.next();

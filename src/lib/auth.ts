@@ -5,9 +5,22 @@ import type { AppEnv } from "./env";
 export const DEMO_SESSION_COOKIE_NAME = "nhai_dpr_demo_session";
 export const DEMO_SESSION_MAX_AGE_SECONDS = 12 * 60 * 60; // 12 hours
 
+export const VISITOR_WORKSPACE_COOKIE_NAME = "nhai_dpr_visitor_workspace";
+export const VISITOR_WORKSPACE_MAX_AGE_SECONDS = 4 * 60 * 60; // 4 hours
+
 export interface DemoSessionPayload {
   v: 1;
   sub: "demo-reviewer";
+  iat: number;
+  exp: number;
+  jti: string;
+}
+
+export interface VisitorWorkspacePayload {
+  v: 1;
+  sub: "visitor-workspace";
+  wid: string;
+  pid: string;
   iat: number;
   exp: number;
   jti: string;
@@ -163,6 +176,127 @@ export async function verifyDemoSessionToken(
   }
 }
 
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export async function createVisitorWorkspaceToken(
+  secret: string,
+  params: {
+    workspaceId: string;
+    projectId: string;
+    jti?: string;
+    nowSeconds?: number;
+    ttlSeconds?: number;
+  }
+): Promise<{ token: string; jti: string; expiresAtSeconds: number }> {
+  if (!secret || secret.trim().length < 32) {
+    throw new Error("DEMO_SESSION_SECRET must be at least 32 characters.");
+  }
+  if (!UUID_REGEX.test(params.workspaceId) || !UUID_REGEX.test(params.projectId)) {
+    throw new Error("Workspace and project IDs must be valid UUIDs.");
+  }
+
+  const nowSeconds = params.nowSeconds ?? Math.floor(Date.now() / 1000);
+  const ttlSeconds = params.ttlSeconds ?? VISITOR_WORKSPACE_MAX_AGE_SECONDS;
+  const jti = params.jti ?? globalThis.crypto.randomUUID();
+  const expiresAtSeconds = nowSeconds + ttlSeconds;
+
+  const payload: VisitorWorkspacePayload = {
+    v: 1,
+    sub: "visitor-workspace",
+    wid: params.workspaceId.toLowerCase(),
+    pid: params.projectId.toLowerCase(),
+    iat: nowSeconds,
+    exp: expiresAtSeconds,
+    jti,
+  };
+
+  const payloadB64 = toBase64Url(textEncoder.encode(JSON.stringify(payload)));
+  const key = await importHmacKey(secret, "sign");
+  const signature = await globalThis.crypto.subtle.sign(
+    "HMAC",
+    key,
+    textEncoder.encode(payloadB64)
+  );
+
+  return {
+    token: `${payloadB64}.${toBase64Url(new Uint8Array(signature))}`,
+    jti,
+    expiresAtSeconds,
+  };
+}
+
+export async function verifyVisitorWorkspaceToken(
+  token: string | undefined | null,
+  secret: string,
+  options?: { nowSeconds?: number }
+): Promise<VisitorWorkspacePayload | null> {
+  if (!token || !secret || secret.trim().length < 32) {
+    return null;
+  }
+
+  const parts = token.split(".");
+  if (parts.length !== 2) {
+    return null;
+  }
+
+  const [payloadB64, sigB64] = parts;
+  if (!payloadB64 || !sigB64) {
+    return null;
+  }
+
+  const signatureBytes = fromBase64Url(sigB64);
+  if (!signatureBytes || signatureBytes.byteLength !== 32) {
+    return null;
+  }
+
+  try {
+    const key = await importHmacKey(secret, "verify");
+    const validSig = await globalThis.crypto.subtle.verify(
+      "HMAC",
+      key,
+      new Uint8Array(signatureBytes),
+      textEncoder.encode(payloadB64)
+    );
+    if (!validSig) {
+      return null;
+    }
+
+    const payloadBytes = fromBase64Url(payloadB64);
+    if (!payloadBytes) {
+      return null;
+    }
+
+    const parsed = JSON.parse(
+      textDecoder.decode(payloadBytes)
+    ) as Partial<VisitorWorkspacePayload>;
+
+    if (
+      parsed.v !== 1 ||
+      parsed.sub !== "visitor-workspace" ||
+      typeof parsed.wid !== "string" ||
+      !UUID_REGEX.test(parsed.wid) ||
+      typeof parsed.pid !== "string" ||
+      !UUID_REGEX.test(parsed.pid) ||
+      typeof parsed.iat !== "number" ||
+      typeof parsed.exp !== "number" ||
+      typeof parsed.jti !== "string" ||
+      parsed.jti.length === 0
+    ) {
+      return null;
+    }
+
+    const nowSeconds = options?.nowSeconds ?? Math.floor(Date.now() / 1000);
+    if (parsed.exp <= nowSeconds) {
+      return null;
+    }
+
+    return parsed as VisitorWorkspacePayload;
+  } catch {
+    return null;
+  }
+}
+
 export function sanitizeRedirectPath(rawNext: string | null | undefined): string {
   if (!rawNext) {
     return "/";
@@ -243,6 +377,19 @@ export function buildSessionCookieOptions(isProduction: boolean) {
     sameSite: "lax" as const,
     path: "/",
     maxAge: DEMO_SESSION_MAX_AGE_SECONDS,
+  };
+}
+
+export function buildVisitorWorkspaceCookieOptions(
+  isProduction: boolean,
+  maxAgeSeconds: number = VISITOR_WORKSPACE_MAX_AGE_SECONDS
+) {
+  return {
+    httpOnly: true,
+    secure: isProduction,
+    sameSite: "lax" as const,
+    path: "/",
+    maxAge: maxAgeSeconds,
   };
 }
 

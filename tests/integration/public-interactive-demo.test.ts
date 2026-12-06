@@ -13,6 +13,7 @@ import { POST as postCrossDocRun } from "../../src/app/api/projects/[projectId]/
 import { POST as postObservation } from "../../src/app/api/projects/[projectId]/observations/route";
 import { GET as getReviewDashboard } from "../../src/app/api/projects/[projectId]/review-dashboard/route";
 import { POST as postValidate } from "../../src/app/api/projects/[projectId]/validate/route";
+import { POST as postWorkspaceRoute } from "../../src/app/api/demo/workspace/route";
 import { GET as getProjects } from "../../src/app/api/projects/route";
 import { createDatabaseConnection } from "../../src/db";
 import { runMigrations } from "../../src/db/migrate";
@@ -243,7 +244,7 @@ describe("Option 2 — Public Interactive Demo + Canonical Read-Only NH-753B", (
     const listJson = (await listRes.json()) as { projects: Array<{ id: string }> };
     const listedIds = listJson.projects.map((p) => p.id);
     expect(listedIds).toContain(DEFAULT_CANONICAL_PROJECT_ID);
-    expect(listedIds).toContain(DEFAULT_SANDBOX_PROJECT_ID);
+    expect(listedIds).not.toContain(DEFAULT_SANDBOX_PROJECT_ID);
     expect(listedIds).not.toContain(PRIVATE_PROJECT_ID);
 
     const canonicalDash = await getReviewDashboard(
@@ -277,101 +278,118 @@ describe("Option 2 — Public Interactive Demo + Canonical Read-Only NH-753B", (
     expect(privateApi.status).toBe(403);
   });
 
-  it("3, 4, 5, 6: supports anonymous sandbox access, validation run, cross-doc run, and review actions", async () => {
-    const conn = createDatabaseConnection();
-    await ensureSandboxInitialized(conn.db);
-
-    const sandboxPage = await proxy(
-      makeRequest(`https://preview.example.com/projects/${DEFAULT_SANDBOX_PROJECT_ID}/review`)
+  it("3, 4, 5, 6: supports anonymous isolated workspace creation, validation run, cross-doc run, and review actions", async () => {
+    const wsRes = await postWorkspaceRoute(
+      makeRequest("https://preview.example.com/api/demo/workspace", {
+        method: "POST",
+        body: { seedSampleData: true },
+      })
     );
-    expect(sandboxPage.status).toBe(200);
+    expect(wsRes.status).toBe(201);
+    const setCookie = wsRes.headers.get("set-cookie") ?? "";
+    const wsCookieMatch = /nhai_dpr_visitor_workspace=([^;]+)/.exec(setCookie);
+    expect(wsCookieMatch).not.toBeNull();
+    const wsCookie = `nhai_dpr_visitor_workspace=${wsCookieMatch![1]}`;
+    const wsProjectId = ((await wsRes.json()) as { project: { id: string } }).project.id;
 
-    // Run validation in sandbox
+    const conn = createDatabaseConnection();
+
+    const wsPage = await proxy(
+      makeRequest(`https://preview.example.com/projects/${wsProjectId}/review`, {
+        cookie: wsCookie,
+      })
+    );
+    expect(wsPage.status).toBe(200);
+
+    // Run validation in isolated workspace
     const valProxy = await proxy(
       makeRequest(
-        `https://preview.example.com/api/projects/${DEFAULT_SANDBOX_PROJECT_ID}/validate`,
-        { method: "POST", body: { force: true } }
+        `https://preview.example.com/api/projects/${wsProjectId}/validate`,
+        { method: "POST", body: { force: true }, cookie: wsCookie }
       )
     );
     expect(valProxy.status).toBe(200);
 
     const valRes = await postValidate(
       makeRequest(
-        `https://preview.example.com/api/projects/${DEFAULT_SANDBOX_PROJECT_ID}/validate`,
-        { method: "POST", body: { force: true } }
+        `https://preview.example.com/api/projects/${wsProjectId}/validate`,
+        { method: "POST", body: { force: true }, cookie: wsCookie }
       ),
-      { params: Promise.resolve({ projectId: DEFAULT_SANDBOX_PROJECT_ID }) }
+      { params: Promise.resolve({ projectId: wsProjectId }) }
     );
-    expect(valRes.status).toBe(200);
+    expect([200, 201]).toContain(valRes.status);
 
-    // Run cross-doc in sandbox
+    // Run cross-doc in isolated workspace
     const xdocRes = await postCrossDocRun(
       makeRequest(
-        `https://preview.example.com/api/projects/${DEFAULT_SANDBOX_PROJECT_ID}/cross-doc/run`,
-        { method: "POST", body: { force: true } }
+        `https://preview.example.com/api/projects/${wsProjectId}/cross-doc/run`,
+        { method: "POST", body: { force: true }, cookie: wsCookie }
       ),
-      { params: Promise.resolve({ projectId: DEFAULT_SANDBOX_PROJECT_ID }) }
+      { params: Promise.resolve({ projectId: wsProjectId }) }
     );
     expect(xdocRes.status).toBe(200);
 
-    // Review a validation finding in sandbox
+    // Review a validation finding in isolated workspace
     const [sandboxFinding] = await conn.db
       .select({ id: validationFindings.id })
       .from(validationFindings)
-      .where(eq(validationFindings.projectId, DEFAULT_SANDBOX_PROJECT_ID))
+      .where(eq(validationFindings.projectId, wsProjectId))
       .limit(1);
     expect(sandboxFinding).toBeDefined();
 
     const reviewRes = await patchFindingReview(
       makeRequest(
-        `https://preview.example.com/api/findings/${sandboxFinding!.id}/review?projectId=${DEFAULT_SANDBOX_PROJECT_ID}`,
+        `https://preview.example.com/api/findings/${sandboxFinding!.id}/review?projectId=${wsProjectId}`,
         {
           method: "PATCH",
-          body: { action: "ACKNOWLEDGED", comment: "Sandbox judge test review" },
+          body: { action: "ACKNOWLEDGED", comment: "Isolated workspace test review" },
+          cookie: wsCookie,
         }
       ),
       { params: Promise.resolve({ findingId: sandboxFinding!.id }) }
     );
     expect(reviewRes.status).toBe(200);
 
-    // Review a cross-doc finding in sandbox
+    // Review a cross-doc finding in isolated workspace
     const [sandboxXdocFinding] = await conn.db
       .select({ id: crossDocFindings.id })
       .from(crossDocFindings)
-      .where(eq(crossDocFindings.projectId, DEFAULT_SANDBOX_PROJECT_ID))
+      .where(eq(crossDocFindings.projectId, wsProjectId))
       .limit(1);
     expect(sandboxXdocFinding).toBeDefined();
     const xdocFindingId = sandboxXdocFinding!.id;
     const xdocReviewRes = await postCrossDocFindingReview(
       makeRequest(
-        `https://preview.example.com/api/projects/${DEFAULT_SANDBOX_PROJECT_ID}/cross-doc/findings/${xdocFindingId}/review`,
+        `https://preview.example.com/api/projects/${wsProjectId}/cross-doc/findings/${xdocFindingId}/review`,
         {
           method: "POST",
-          body: { action: "ACKNOWLEDGED", comment: "Sandbox cross-doc review" },
+          body: { action: "ACKNOWLEDGED", comment: "Isolated workspace cross-doc review" },
+          cookie: wsCookie,
         }
       ),
       {
         params: Promise.resolve({
-          projectId: DEFAULT_SANDBOX_PROJECT_ID,
+          projectId: wsProjectId,
           findingId: xdocFindingId,
         }),
       }
     );
     expect(xdocReviewRes.status).toBe(200);
 
-    // Create observation in sandbox
+    // Create observation in isolated workspace
     const obsRes = await postObservation(
       makeRequest(
-        `https://preview.example.com/api/projects/${DEFAULT_SANDBOX_PROJECT_ID}/observations`,
+        `https://preview.example.com/api/projects/${wsProjectId}/observations`,
         {
           method: "POST",
           body: {
             observationType: "REVIEW_NOTE",
-            comment: "Judge Sandbox Note: Testing observation workflow in sandbox.",
+            comment: "Visitor Workspace Note: Testing observation workflow.",
           },
+          cookie: wsCookie,
         }
       ),
-      { params: Promise.resolve({ projectId: DEFAULT_SANDBOX_PROJECT_ID }) }
+      { params: Promise.resolve({ projectId: wsProjectId }) }
     );
     expect(obsRes.status).toBe(201);
   });

@@ -10,7 +10,7 @@ import {
 } from "@/lib/auth";
 import { getEnv } from "@/lib/env";
 import {
-  evaluatePublicDemoRequest,
+  evaluatePublicDemoRequestAsync,
   extractClientIp,
 } from "@/lib/public-demo";
 
@@ -96,7 +96,7 @@ export async function proxy(request: NextRequest) {
   if (!session) {
     const wsToken = request.cookies.get(VISITOR_WORKSPACE_COOKIE_NAME)?.value;
     const wsPayload = await verifyVisitorWorkspaceToken(wsToken, secret);
-    const publicEval = evaluatePublicDemoRequest(
+    const publicEval = await evaluatePublicDemoRequestAsync(
       pathname,
       request.method,
       env,
@@ -118,9 +118,9 @@ export async function proxy(request: NextRequest) {
       );
     }
 
-    if (publicEval.status === 403) {
+    if (publicEval.status === 403 || publicEval.status === 503 || publicEval.status === 429) {
       return new NextResponse(publicEval.reason ?? "Forbidden.", {
-        status: 403,
+        status: publicEval.status,
         headers: { "Cache-Control": "no-store" },
       });
     }

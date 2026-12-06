@@ -232,6 +232,57 @@ export function validateDemoAuthConfig(raw: {
   return issues;
 }
 
+export function validateUpstashRedisConfig(raw: {
+  NODE_ENV: "development" | "test" | "production";
+  UPSTASH_REDIS_REST_URL?: string;
+  UPSTASH_REDIS_REST_TOKEN?: string;
+}): Array<{ field: string; message: string }> {
+  const issues: Array<{ field: string; message: string }> = [];
+  const hasUrl = Boolean(raw.UPSTASH_REDIS_REST_URL);
+  const hasToken = Boolean(raw.UPSTASH_REDIS_REST_TOKEN);
+
+  if (hasUrl !== hasToken) {
+    if (!hasUrl) {
+      issues.push({
+        field: "UPSTASH_REDIS_REST_URL",
+        message:
+          "UPSTASH_REDIS_REST_URL is required when UPSTASH_REDIS_REST_TOKEN is configured.",
+      });
+    }
+    if (!hasToken) {
+      issues.push({
+        field: "UPSTASH_REDIS_REST_TOKEN",
+        message:
+          "UPSTASH_REDIS_REST_TOKEN is required when UPSTASH_REDIS_REST_URL is configured.",
+      });
+    }
+    return issues;
+  }
+
+  if (raw.UPSTASH_REDIS_REST_URL) {
+    try {
+      const parsed = new URL(raw.UPSTASH_REDIS_REST_URL);
+      const allowHttp = raw.NODE_ENV !== "production";
+      const validProto =
+        parsed.protocol === "https:" || (allowHttp && parsed.protocol === "http:");
+      if (!validProto || !parsed.hostname) {
+        issues.push({
+          field: "UPSTASH_REDIS_REST_URL",
+          message:
+            "UPSTASH_REDIS_REST_URL must be a valid https:// URL with a hostname.",
+        });
+      }
+    } catch {
+      issues.push({
+        field: "UPSTASH_REDIS_REST_URL",
+        message: "UPSTASH_REDIS_REST_URL must be a valid URL.",
+      });
+    }
+  }
+
+  return issues;
+}
+
 const envSchema = z
   .object({
     DATABASE_URL: z
@@ -402,6 +453,16 @@ const envSchema = z
       .string()
       .uuid()
       .default(DEFAULT_SANDBOX_PROJECT_ID),
+    UPSTASH_REDIS_REST_URL: z
+      .string()
+      .trim()
+      .optional()
+      .transform((value) => (value && value.length > 0 ? value : undefined)),
+    UPSTASH_REDIS_REST_TOKEN: z
+      .string()
+      .trim()
+      .optional()
+      .transform((value) => (value && value.length > 0 ? value : undefined)),
   })
   .superRefine((data, ctx) => {
     const dbError = validateDatabaseConfig(
@@ -432,6 +493,14 @@ const envSchema = z
         code: z.ZodIssueCode.custom,
         path: [authIssue.field],
         message: authIssue.message,
+      });
+    }
+
+    for (const redisIssue of validateUpstashRedisConfig(data)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [redisIssue.field],
+        message: redisIssue.message,
       });
     }
 

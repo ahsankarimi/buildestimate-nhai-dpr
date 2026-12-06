@@ -12,7 +12,13 @@ import {
 import { getDb } from "@/db";
 import { getActiveVisitorWorkspace } from "@/modules/workspaces/service";
 import { getEnv, type AppEnv } from "./env";
-import { checkSlidingWindowRateLimit, type RateLimitRule } from "./rate-limit";
+import {
+  checkDistributedRateLimit,
+  checkSlidingWindowRateLimit,
+  isDistributedRateLimitConfigured,
+  isProductionDeploymentEnv,
+  type RateLimitRule,
+} from "./rate-limit";
 
 export const PUBLIC_DEMO_RATE_LIMITS: Record<
   "read" | "export" | "run" | "write" | "workspace",
@@ -25,31 +31,37 @@ export const PUBLIC_DEMO_RATE_LIMITS: Record<
   workspace: { windowMs: 15 * 60_000, maxRequests: 8 },
 };
 
+export type PublicDemoEnvCheck = Pick<
+  AppEnv,
+  | "NODE_ENV"
+  | "VERCEL_ENV"
+  | "PUBLIC_INTERACTIVE_DEMO"
+  | "PUBLIC_CANONICAL_PROJECT_ID"
+  | "PUBLIC_SANDBOX_PROJECT_ID"
+  | "DEMO_SESSION_SECRET"
+  | "UPSTASH_REDIS_REST_URL"
+  | "UPSTASH_REDIS_REST_TOKEN"
+>;
+
 /**
- * Fail-closed Production guard:
- * Public interactive demo is NEVER active in Vercel Production or any unverified
- * NODE_ENV=production environment where VERCEL_ENV !== "preview".
+ * Fail-closed Production & Preview gate:
+ * - Public interactive demo is OFF by default (requires PUBLIC_INTERACTIVE_DEMO === true).
+ * - Requires distinct canonical and sandbox project IDs.
+ * - In NODE_ENV === "production", requires a valid DEMO_SESSION_SECRET (>= 32 chars).
+ * - In Production deployments (VERCEL_ENV === "production" or unverified production),
+ *   additionally requires distributed rate limiting (UPSTASH_REDIS_REST_URL + TOKEN).
  */
-export function isPublicInteractiveDemoActive(
-  env: Pick<
-    AppEnv,
-    | "NODE_ENV"
-    | "VERCEL_ENV"
-    | "PUBLIC_INTERACTIVE_DEMO"
-    | "PUBLIC_CANONICAL_PROJECT_ID"
-    | "PUBLIC_SANDBOX_PROJECT_ID"
-  >
-): boolean {
+export function isPublicInteractiveDemoActive(env: PublicDemoEnvCheck): boolean {
   if (!env.PUBLIC_INTERACTIVE_DEMO) {
     return false;
   }
-  if (env.VERCEL_ENV === "production") {
-    return false;
-  }
-  if (env.NODE_ENV === "production" && env.VERCEL_ENV !== "preview") {
-    return false;
-  }
   if (env.PUBLIC_CANONICAL_PROJECT_ID === env.PUBLIC_SANDBOX_PROJECT_ID) {
+    return false;
+  }
+  if (env.NODE_ENV === "production" && !env.DEMO_SESSION_SECRET) {
+    return false;
+  }
+  if (isProductionDeploymentEnv(env) && !isDistributedRateLimitConfigured(env)) {
     return false;
   }
   return true;
@@ -75,7 +87,7 @@ export function isAllowedPublicProjectId(
 
 export interface PublicDemoEvaluation {
   allowed: boolean;
-  status: 401 | 403 | 429 | 200;
+  status: 401 | 403 | 429 | 503 | 200;
   reason?: string;
   rateBucket?: keyof typeof PUBLIC_DEMO_RATE_LIMITS;
   retryAfterSeconds?: number;
@@ -125,18 +137,10 @@ const API_NON_PROJECT_SANDBOX_WRITE_PATTERNS = [
   /^\/api\/extractions\/results\/[0-9a-f-]{36}\/review$/i,
 ];
 
-export function evaluatePublicDemoRequest(
+function evaluatePublicDemoRouteRule(
   pathname: string,
   method: string,
-  env: Pick<
-    AppEnv,
-    | "NODE_ENV"
-    | "VERCEL_ENV"
-    | "PUBLIC_INTERACTIVE_DEMO"
-    | "PUBLIC_CANONICAL_PROJECT_ID"
-    | "PUBLIC_SANDBOX_PROJECT_ID"
-  >,
-  clientIp: string = "anonymous",
+  env: PublicDemoEnvCheck,
   visitorWorkspaceProjectId?: string | null
 ): PublicDemoEvaluation {
   if (!isPublicInteractiveDemoActive(env)) {
@@ -261,21 +265,89 @@ export function evaluatePublicDemoRequest(
     };
   }
 
+  return { allowed: true, status: 200, rateBucket };
+}
+
+export function evaluatePublicDemoRequest(
+  pathname: string,
+  method: string,
+  env: PublicDemoEnvCheck,
+  clientIp: string = "anonymous",
+  visitorWorkspaceProjectId?: string | null
+): PublicDemoEvaluation {
+  const routeEval = evaluatePublicDemoRouteRule(
+    pathname,
+    method,
+    env,
+    visitorWorkspaceProjectId
+  );
+  if (!routeEval.allowed || !routeEval.rateBucket) {
+    return routeEval;
+  }
+
   const rl = checkSlidingWindowRateLimit(
-    `${clientIp}:${rateBucket}`,
-    PUBLIC_DEMO_RATE_LIMITS[rateBucket]
+    `${clientIp}:${routeEval.rateBucket}`,
+    PUBLIC_DEMO_RATE_LIMITS[routeEval.rateBucket]
   );
   if (!rl.allowed) {
     return {
       allowed: false,
       status: 429,
       reason: "Public demo rate limit exceeded. Please wait before retrying.",
-      rateBucket,
+      rateBucket: routeEval.rateBucket,
       retryAfterSeconds: rl.retryAfterSeconds,
     };
   }
 
-  return { allowed: true, status: 200, rateBucket };
+  return routeEval;
+}
+
+export async function evaluatePublicDemoRequestAsync(
+  pathname: string,
+  method: string,
+  env: PublicDemoEnvCheck,
+  clientIp: string = "anonymous",
+  visitorWorkspaceProjectId?: string | null,
+  fetchImpl?: typeof fetch
+): Promise<PublicDemoEvaluation> {
+  const routeEval = evaluatePublicDemoRouteRule(
+    pathname,
+    method,
+    env,
+    visitorWorkspaceProjectId
+  );
+  if (!routeEval.allowed || !routeEval.rateBucket) {
+    return routeEval;
+  }
+
+  const rl = await checkDistributedRateLimit({
+    bucket: routeEval.rateBucket,
+    clientIp,
+    rule: PUBLIC_DEMO_RATE_LIMITS[routeEval.rateBucket],
+    env,
+    fetchImpl,
+  });
+
+  if (rl.unavailable) {
+    return {
+      allowed: false,
+      status: 503,
+      reason: "Public rate-limiting service is temporarily unavailable.",
+      rateBucket: routeEval.rateBucket,
+    };
+  }
+
+  if (!rl.allowed) {
+    return {
+      allowed: false,
+      status: 429,
+      reason: "Public demo rate limit exceeded. Please wait before retrying.",
+      rateBucket: routeEval.rateBucket,
+      retryAfterSeconds: rl.retryAfterSeconds,
+    };
+  }
+
+  return routeEval;
 }
 
 export function extractClientIp(request: NextRequest): string {

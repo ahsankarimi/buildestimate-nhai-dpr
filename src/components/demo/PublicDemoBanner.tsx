@@ -141,7 +141,7 @@ export function PublicDemoBanner() {
         <div className="space-y-0.5">
           <div className="flex flex-wrap items-center gap-2 font-semibold">
             <span className="rounded bg-amber-200 px-1.5 py-0.5 text-[11px] uppercase tracking-wide text-amber-900">
-              NHAI Hackathon Preview
+              Public Interactive Demo
             </span>
             {inWorkspace ? (
               <span>
@@ -156,8 +156,8 @@ export function PublicDemoBanner() {
               </span>
             ) : (
               <span>
-                Public Interactive Preview — explore NH-753B (read-only) or
-                create your own isolated workspace.
+                Public Interactive Demo — explore NH-753B (read-only) or create
+                your own isolated workspace.
               </span>
             )}
           </div>
